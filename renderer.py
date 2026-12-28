@@ -6,7 +6,8 @@ import numpy as np
 from PIL import Image
 
 import kernels as K
-from level import read_init
+from level import parse_lingo, read_init
+from propdraw import BUILT_IN, PropDrawer, reach
 
 CODES = {(255, 255, 255): 0, (255, 0, 0): 1, (0, 255, 0): 2, (0, 0, 255): 3, (255, 0, 255): 4, (0, 255, 255): 5,
          (255, 150, 255): 6, (150, 255, 255): 7, (150, 0, 150): 8, (0, 150, 150): 9,
@@ -47,7 +48,20 @@ class Assets:
         self.tiles = read_init(os.path.join(data_dir, "Graphics", "Init.txt"))
         self.props = read_init(os.path.join(data_dir, "Props", "Init.txt"))
         self.materials = read_init(os.path.join(data_dir, "Materials", "Init.txt"))
-        self.ids, self.images = {}, []
+        self.ids, self.images, self.raws = {}, [], {}
+        self.tone_table = np.zeros((256, 3))        # painted colours, 0 to 1, by their number. 0 is none
+        self.tone_ids = {}
+        self.prop_colours = []
+        try:
+            with open(os.path.join(data_dir, "Props", "propColors.txt"), encoding="utf-8", errors="replace") as f:
+                self.prop_colours = [parse_lingo(line)[1] for line in f.read().splitlines() if line.startswith("[")]
+        except (OSError, TypeError, IndexError):
+            pass
+        try:
+            with open(os.path.join(data_dir, "editorConfig.txt"), encoding="utf-8", errors="replace") as f:
+                self.swaps_first = "backgroundscenes fix : true" in f.read().lower()
+        except OSError:
+            self.swaps_first = False
         self.atlas = np.zeros(1 << 22, np.uint8)
         self.used = 0
         self.off, self.w, self.h = [], [], []
@@ -58,17 +72,71 @@ class Assets:
         key = (folder, name.lower())
         if key not in self.ids:
             path = self.cast.get(name.lower()) or os.path.join(self.data_dir, folder, name + ".png")
-            self.ids[key] = self._add(path) if os.path.isfile(path) else BLANK
+            self.ids[key] = self._add(path, name.lower() in self.cast) if os.path.isfile(path) else BLANK
         return self.ids[key]
 
-    def raw(self, name, folder):
-        path = self.cast.get(name.lower()) or os.path.join(self.data_dir, folder, name + ".png")
-        with Image.open(path) as im:
-            return np.array(im.convert("RGB"))
-
-    def _add(self, path):
+    @staticmethod
+    def _load(path, cast):
+        """A picture as RGBA. A render cuts off white borders, except of the pictures that come with the renderer."""
         with Image.open(path) as im:
             a = np.array(im.convert("RGBA"))
+        if not cast:
+            full = (a[..., :3] != 255).any(-1)
+            ys, xs = np.flatnonzero(full.any(1)), np.flatnonzero(full.any(0))
+            if len(ys):
+                a = a[ys[0]:ys[-1] + 1, xs[0]:xs[-1] + 1]
+        return a
+
+    def raw(self, name, folder):
+        """The colours of a picture. See-through pixels count too, as they do in a render."""
+        key = (folder, name.lower())
+        if key not in self.raws:
+            cast = self.cast.get(key[1])
+            self.raws[key] = self._load(cast or os.path.join(self.data_dir, folder, name + ".png"), cast)[..., :3].copy()
+        return self.raws[key]
+
+    def tone(self, rgb):
+        """The number of a painted colour. A render can have 255, so after that it is the closest one."""
+        rgb = tuple(int(c) for c in rgb)
+        if rgb == (0, 0, 0) or self.prop_colours and rgb == tuple(self.prop_colours[0]):
+            return 0        # a render leaves out black, and the other one only stands for the rainbow shimmer
+        if rgb not in self.tone_ids:
+            n = len(self.tone_ids) + 1
+            if n > 255:
+                return int(np.abs(self.tone_table[1:] * 255 - rgb).sum(axis=1).argmin()) + 1
+            self.tone_ids[rgb] = n
+            self.tone_table[n] = np.array(rgb) / 255
+        return self.tone_ids[rgb]
+
+    def prop_colour(self, number):
+        """The number of the colour that was picked for a prop."""
+        return self.tone(self.prop_colours[number - 1]) if 0 < number <= len(self.prop_colours) else 0
+
+    def tones(self, name, folder, tint=0):
+        """Atlas id of a picture's own colours, mixed with one from the prop colour list, or None if there is no file."""
+        key = ("tones", folder, name.lower(), tint)
+        if key not in self.ids:
+            try:
+                rgb = self.raw(name, folder).astype(np.int64)
+            except OSError:
+                return None
+            if 0 < tint <= len(self.prop_colours):
+                rgb = np.minimum(255, rgb + self.prop_colours[tint - 1])
+            packed = rgb[..., 0] << 16 | rgb[..., 1] << 8 | rgb[..., 2]
+            empty = (packed == 0xffffff) | (packed == 0)
+            if len(np.unique(packed[~empty])) > 60:
+                packed = packed & 0xe0e0e0 | 0x101010       # leave room for the other pictures
+                self.swaps_first = False        # the colour that a render would swap is only a few pixels of these
+            colours, where = np.unique(packed, return_inverse=True)
+            used = set(np.unique(packed[~empty]).tolist())
+            numbers = np.array([self.tone((c >> 16, c >> 8 & 255, c & 255)) if c in used else 0 for c in colours.tolist()], np.uint8)
+            codes = numbers[where.reshape(packed.shape)]
+            codes[empty] = 0
+            self.ids[key] = self._store(codes)
+        return self.ids[key]
+
+    def _add(self, path, cast):
+        a = self._load(path, cast)
         r, g, b, alpha = (a[..., i].astype(np.int32) for i in range(4))
         code = np.where((r > 200) & (g > 200) & (b > 200), 0,
                         np.where((b >= r) & (b >= g) & (b > 60), 3, np.where((g >= r) & (g > 60), 2, 1))).astype(np.uint8)
@@ -76,6 +144,9 @@ class Assets:
         for (cr, cg, cb), c in CODES.items():
             code[packed == ((cr << 16) | (cg << 8) | cb)] = c
         code[alpha == 0] = 0
+        return self._store(code)
+
+    def _store(self, code):
         n = code.size
         while self.used + n > self.atlas.size:
             self.atlas = np.concatenate([self.atlas, np.zeros_like(self.atlas)])
@@ -112,7 +183,7 @@ def code_table():
 class Renderer:
     def __init__(self, assets):
         self.assets = assets
-        self.px = self.goo = None
+        self.px = self.goo = self.dc = None        # dc: colours painted on by decals
         self.level = None
         self.missing = set()
 
@@ -125,12 +196,14 @@ class Renderer:
         if old is None or old.size != lv.size or old.seed != lv.seed or old.default_material != lv.default_material:
             self.px = np.zeros((h * 20, w * 20, 33), np.uint8)
             self.goo = np.zeros((h * 20, w * 20), np.uint8)
+            self.dc = None
             area = (0, 0, w, h)
         else:
             boxes = self._changes(old, lv)
             if boxes:
                 area = (max(0, min(b[0] for b in boxes) - 4), max(0, min(b[1] for b in boxes) - 4),
                         min(w, max(b[2] for b in boxes) + 4), min(h, max(b[3] for b in boxes) + 4))
+                area = self._with_whole_props(lv, area)
         relight = area is not None or old is None or old.sunlight != lv.sunlight or old.light_angle != lv.light_angle \
             or old.flatness != lv.flatness or not np.array_equal(old.light_image, lv.light_image)
         self.level = lv
@@ -144,6 +217,20 @@ class Renderer:
             else:
                 K.unlight(self.px)
         return area or ((0, 0, 0, 0) if relight else None)
+
+    def _with_whole_props(self, lv, area):
+        """Moss hangs over what is there, and holes change what is around them, so these are only redrawn as a whole."""
+        whole = [self._prop_box(p) for p in lv.props
+                 if p[1].lower().startswith("moss ") or (self._prop_info(p[1])[0] or {}).get("tp") == "antimatter"]
+        while True:
+            grown = area
+            for b in whole:
+                if b[0] < area[2] and b[2] > area[0] and b[1] < area[3] and b[3] > area[1]:
+                    grown = (max(0, min(grown[0], b[0])), max(0, min(grown[1], b[1])),
+                             min(lv.size[0], max(grown[2], b[2])), min(lv.size[1], max(grown[3], b[3])))
+            if grown == area:
+                return area
+            area = grown
 
     def _changes(self, old, lv):
         boxes = []
@@ -196,13 +283,16 @@ class Renderer:
         left, top = x - (sw + 1) // 2 + 1 - bf, y - (sh + 1) // 2 + 1 - bf
         return left, top, left + sw + 2 * bf, top + sh + 2 * bf
 
-    @staticmethod
-    def _prop_box(p):
-        pts = list(p[3])
-        extra = p[4].get("points") if len(p) > 4 and isinstance(p[4], dict) else None
-        pts += [(a[0] * 0.8, a[1] * 0.8) for a in extra or []]
+    def _prop_box(self, p):
+        """The cells a prop can be in."""
+        info, pts = self._prop_info(p[1])[0], list(p[3])
+        more = reach(p, info) if info else 1
+        tree = p[4].get("treeparameters")
+        if tree:
+            pts += [(a[0] * .8, a[1] * .8) for a in (tree["trunkpos"], tree["leafpos"])]
+        pts += [(a[0] * 0.8, a[1] * 0.8) for a in p[4].get("points") or []]
         xs, ys = [a[0] / 16 for a in pts], [a[1] / 16 for a in pts]
-        return int(min(xs)) - 1, int(min(ys)) - 1, int(max(xs)) + 2, int(max(ys)) + 2
+        return int(min(xs)) - more, int(min(ys)) - more, int(max(xs)) + 1 + more, int(max(ys)) + 1 + more
 
     # ---- drawing -------------------------------------------------------------------------------------------------
 
@@ -217,6 +307,8 @@ class Renderer:
         self.missing = set()
         self.default_open = lv.default_material
         K.clear(self.px, *clip)
+        if self.dc is not None:
+            K.clear(self.dc, *clip)
         x0, y0, x1, y1 = max(0, ax0 - 1), max(0, ay0 - 1), min(w, ax1 + 1), min(h, ay1 + 1)
 
         heads = []
@@ -507,84 +599,42 @@ class Renderer:
 
     # ---- props and effects ---------------------------------------------------------------------------------------
 
+    def need_tones(self):
+        """Painted colours take a lot of memory, so there is only room for them once something has them."""
+        if self.dc is None:
+            self.dc = np.zeros(self.px.shape[:2] + (30,), np.uint8)
+
     def _props(self, lv, clip, when):
-        order = sorted(lv.props, key=lambda p: p[4].get("renderorder", 0) if isinstance(p[4], dict) else 0)
-        for p in order:
-            settings = p[4] if isinstance(p[4], dict) else {}
-            if settings.get("rendertime", 0) != when:
+        drawer = PropDrawer(self, lv, clip)
+        for p in sorted(lv.props, key=lambda p: p[4].get("renderorder", 0)):
+            if p[4].get("rendertime", 0) != when:
                 continue
-            name, dp = p[1], min(29, max(0, -int(p[0])))
-            quad = [(a[0] * 1.25, a[1] * 1.25) for a in p[3]]
-            if settings.get("points"):
-                self._rope(settings["points"], dp, clip)
-                self.missing.add(name + " (drawn as a plain line)")
+            info, folder = self._prop_info(p[1])
+            if info is None:
+                self.missing.add(p[1])
                 continue
-            info, folder = self.assets.props.get(name), "Props"
-            if info is None and name in self.assets.tiles:
-                t = self.assets.tiles[name]
-                if t.get("tp") == "box":
-                    self.missing.add(name)
-                    continue
-                bf = t.get("bftiles", 0)
-                info = {"tp": "variedStandard" if t.get("rnd", 1) > 1 else "standard", "colortreatment": "standard",
-                        "sz": (t["sz"][0] + 2 * bf, t["sz"][1] + 2 * bf), "repeatl": t.get("repeatl") or [10]}
-                folder = "Graphics"
-            kind = str(info.get("tp", "")).lower() if info else ""
-            if kind not in ("standard", "variedstandard", "soft", "variedsoft"):
-                self.missing.add(name)
+            b = self._prop_box(p)
+            if b[0] * 20 >= clip[2] or b[1] * 20 >= clip[3] or b[2] * 20 <= clip[0] or b[3] * 20 <= clip[1]:
                 continue
-            xs, ys = [a[0] for a in quad], [a[1] for a in quad]
-            box = (max(clip[0], int(min(xs))), max(clip[1], int(min(ys))),
-                   min(clip[2], int(max(xs)) + 1), min(clip[3], int(max(ys)) + 1))
-            if box[0] >= box[2] or box[1] >= box[3]:
-                continue
-            var = max(0, int(settings.get("variation", 1)) - 1) if kind.startswith("varied") else 0
             try:
-                if "soft" in kind:
-                    raw = self.assets.raw(name, folder)
-                    size = info.get("pxlsize") or (raw.shape[1], raw.shape[0])
-                    size = (min(size[0], raw.shape[1]), min(size[1], raw.shape[0]))
-                    height = np.where((raw == 255).all(-1), 0, raw[..., 1]).astype(np.uint8)
-                    thick = int(settings.get("customdepth", info.get("depth", 5)))
-                    K.warp_soft(self.px, self._homography(quad, *size), height, size[0], size[1], size[0] * var, 0,
-                                dp, max(1, thick), float(info.get("contourexp", 1)), int(info.get("round", 0)), *box)
-                else:
-                    img = self.assets.image(name, folder)
-                    if img == BLANK:
-                        self.missing.add(name)
-                        continue
-                    w, h = info["sz"][0] * 20, info["sz"][1] * 20
-                    hom = self._homography(quad, w, h)
-                    bevel = int(info.get("bevel", 0)) if info.get("colortreatment") == "bevel" else 0
-                    d = dp
-                    for i, n in enumerate(info.get("repeatl") or [1]):
-                        if d >= 30:
-                            break
-                        K.warp(self.px, hom, self.assets.images[img], w, h, w * var, h * i + 1, d, min(30, d + n),
-                               bevel, *box)
-                        d += n
-            except (OSError, np.linalg.LinAlgError):
-                self.missing.add(name)
+                if not drawer.draw(p, info, folder):
+                    self.missing.add(p[1])
+            except (OSError, KeyError, IndexError, TypeError, ValueError, ZeroDivisionError):
+                self.missing.add(p[1])      # a prop that is set up in a way this doesn't know
+        drawer.flush()
 
-    @staticmethod
-    def _homography(quad, w, h):
-        """3x3 matrix taking room pixels to image pixels."""
-        rows, rhs = [], []
-        for (x, y), (u, v) in zip(quad, ((0, 0), (w, 0), (w, h), (0, h))):
-            rows.append([x, y, 1, 0, 0, 0, -u * x, -u * y])
-            rows.append([0, 0, 0, x, y, 1, -v * x, -v * y])
-            rhs += [u, v]
-        return np.append(np.linalg.solve(np.array(rows, float), np.array(rhs, float)), 1.0).reshape(3, 3)
-
-    def _rope(self, points, dp, clip):
-        pxl, jobs = self.assets.image("pxl"), []
-        for a, b in zip(points, points[1:]):
-            n = int(max(abs(b[0] - a[0]), abs(b[1] - a[1]))) + 1
-            for i in range(n):
-                x, y = int(a[0] + (b[0] - a[0]) * i / n), int(a[1] + (b[1] - a[1]) * i / n)
-                jobs.append((pxl, 0, 0, 1, 1, x - 2, y - 2, 4, 4, dp, min(30, dp + 3), 1, 0))
-                jobs.append((pxl, 0, 0, 1, 1, x - 1, y - 2, 2, 2, dp, dp + 1, 3, 0))
-        self._run(jobs, clip)
+    def _prop_info(self, name):
+        """(the prop's entry in the prop list, the folder with its picture), or (None, "") if it can't be drawn"""
+        info = self.assets.props.get(name) or BUILT_IN.get(name.lower())
+        if info:
+            return info, "Props"
+        t = self.assets.tiles.get(name)
+        if not t or t.get("tp") == "box":
+            return None, ""
+        bf = t.get("bftiles", 0)
+        return {"tp": "variedStandard" if t.get("rnd", 1) > 1 else "standard", "colortreatment": "standard",
+                "sz": (t["sz"][0] + 2 * bf, t["sz"][1] + 2 * bf), "repeatl": t.get("repeatl") or [10],
+                "vars": t.get("rnd", 1), "tags": t.get("tags") or []}, "Graphics"
 
     def _effects(self, lv, area, clip):
         w, h = lv.size
@@ -671,6 +721,29 @@ class Renderer:
 
     # ---- picture -------------------------------------------------------------------------------------------------
 
+    def tones(self, codes, left, top, camera):
+        """The painted colours of a picture, 0 to 1, by their number.
+
+        With one of the renderer's options on, which it is by default, the first colour that a render comes across, row
+        by row, turns into the second one it finds. The game shows it like that, so this does too.
+        """
+        table = self.assets.tone_table
+        if self.dc is None or not self.assets.swaps_first:
+            return table
+        x, y = (int(v) for v in self.level.cameras[camera])
+        view = codes[y - top:y - top + 800, x - left:x - left + 1400]
+        painted, numbers = (view >> 8 & 8 > 0) & (view != 0xffffff), 255 - (view >> 16 & 255)
+        if not painted.any():
+            return table
+        table, first = table.copy(), numbers.flat[painted.argmax()]
+        others = painted & (numbers != first)
+        if others.any():
+            table[first] = table[numbers.flat[others.argmax()]]
+        else:       # there is no second one, so the game reads a normal pixel in its place
+            code = int(view[0, 1])
+            table[first] = (code & 255) / 255, (code >> 8 & 255) / 255, (code >> 16 & 255) / 255
+        return table
+
     def picture(self, camera, lut, sky):
         """The whole room, seen from one camera. Returns (0xffRRGGBB array, left, top) in room pixels."""
         lv = self.level
@@ -683,5 +756,5 @@ class Renderer:
         for i, (deg, strength) in enumerate(lv.camera_quads[camera]):
             rad = -2 * math.pi * (deg + 90) / 360
             corners[i] = (-math.cos(rad) * strength, math.sin(rad) * strength)
-        K.compose(self.px, out, left, top, cx, cy, corners, lut, np.uint32(sky))
+        K.compose(self.px, K.NO_TONES if self.dc is None else self.dc, out, left, top, cx, cy, corners, lut, np.uint32(sky))
         return out, left, top

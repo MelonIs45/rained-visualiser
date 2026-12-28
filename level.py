@@ -4,7 +4,7 @@ import re
 
 import numpy as np
 
-TOKEN = re.compile(r'\s*(?:(#\w+)\s*:|"((?:[^"])*)"|(-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)|(\w+)\s*(\()|([\[\](),])|(#?\w+))')
+TOKEN = re.compile(r'\s*(?:(#\w+|[a-z]\w*)\s*:|"((?:[^"])*)"|(-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)|(\w+)\s*(\()|([\[\](),])|(#?\w+))')
 
 
 def parse_lingo(text):
@@ -27,7 +27,7 @@ def parse_lingo(text):
     for m in tokens:
         key, string, number, func, _, punct, word = m.groups()
         if key is not None:
-            stack[-1][2] = key[1:].lower()
+            stack[-1][2] = key.lstrip("#").lower()      # Rained's own prop list leaves out some of the #
         elif string is not None:
             put(string)
         elif number is not None:
@@ -147,7 +147,9 @@ class LevelReader:
         water = self._line("water", lines[7], parse_lingo) if len(lines) > 7 and lines[7].startswith("[") else {}
         lv.water = int(water.get("waterlevel", -1))
         props = self._line("props", lines[8], parse_lingo) if len(lines) > 8 and lines[8].startswith("[") else {}
-        lv.props = props.get("props", []) if isinstance(props, dict) else []
+        # each is [depth, name, place in the list, corners, everything else]
+        lv.props = [[*p[:4], {**p[4].get("settings", {}), **p[4]} if len(p) > 4 and isinstance(p[4], dict) else {}]
+                    for p in (props.get("props") or [] if isinstance(props, dict) else [])]
 
         lv.light_image = self._read_light(png_path, w, h)
         return lv

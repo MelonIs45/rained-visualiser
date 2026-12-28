@@ -250,12 +250,13 @@ class Worker(threading.Thread):
             if (self.version, camera) != drawn:
                 drawn = (self.version, camera)
                 codes, left, top = self.renderer.picture(camera, self.code_table, 0xffffff)
+                tones = self.renderer.tones(codes, left, top, camera)
                 lines, symbols = self.renderer.pipe_lines(camera), self.renderer.pipe_symbols(camera)
             key = drawn + (pipes,)
             if key != shown or look != shown_look:
                 shown, shown_look = key, look
                 corner = self.level.cameras[camera]
-                out, pipe_colours = self._shade(codes, left - corner[0], top - corner[1], look, camera)
+                out, pipe_colours = self._shade(codes, left - corner[0], top - corner[1], look, camera, tones)
                 if pipes:
                     self._paint(out, left, top, lines, pipe_colours[0])
                     self._paint(out, left, top, symbols, pipe_colours[1])
@@ -283,7 +284,13 @@ class Worker(threading.Thread):
         lamp = np.zeros((320, 320), np.uint8)
         k.light(px, lamp, goo, np.empty(lamp.shape, np.int8), 0.0, 1.0, 1)
         k.unlight(px)
-        k.compose(px, i32.copy(), 0, 0, 0.0, 0.0, np.zeros((4, 2)), np.zeros((30, 2, 16), np.uint32), np.uint32(0))
+        quad = np.array([0, 0, 2, 0, 2, 2, 0, 2], np.float64)
+        k.stretch(px, np.zeros((1, k.QUAD)), *self.renderer.assets.lookup(), *area) \
+            if self.renderer.assets.image("pxl") >= 0 else None
+        sheet, rgb = k.place(quad, 0.0, 0.0, 2.0, 2.0, 2, 2), np.zeros((4, 3), np.uint8)
+        k.soft(px, *sheet, rgb, 0, 1, np.zeros(7), np.zeros(3, np.int64), k.NO_TONES, rgb[0, :1], 0, *area)
+        k.carve(px, *sheet, rgb, 0, 1, *area)
+        k.compose(px, k.NO_TONES, i32.copy(), 0, 0, 0.0, 0.0, np.zeros((4, 2)), np.zeros((30, 2, 16), np.uint32), np.uint32(0))
         k.shade(i32, i32.copy(), 0.0, 0.0, np.zeros((8, 32, 3)), np.zeros((256, 3)), np.zeros((64, 64)),
                 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0)
         k.show(np.empty((2, 2, 3), np.uint8), i32, 0, 0, i32, 0, 0, False, 0.0, 0.0, 1.0, np.zeros(4), 0, 0)

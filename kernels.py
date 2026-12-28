@@ -79,66 +79,179 @@ def _hash(a):
     return (a ^ (a >> 15)) & 0xffffffff
 
 
-@njit(cache=True, nogil=True)
-def warp(px, hom, img, w, h, sx, sy, la, lb, bevel, x0, y0, x1, y1):
-    """Paint an image through a 3x3 output->source mapping (props can be rotated and stretched)."""
-    for y in range(y0, y1):
-        for x in range(x0, x1):
-            fx, fy = x + 0.5, y + 0.5
-            d = hom[2, 0] * fx + hom[2, 1] * fy + hom[2, 2]
-            if d == 0:
-                continue
-            u = (hom[0, 0] * fx + hom[0, 1] * fy + hom[0, 2]) / d
-            v = (hom[1, 0] * fx + hom[1, 1] * fy + hom[1, 2]) / d
-            if u < 0 or v < 0 or u >= w or v >= h:
-                continue
-            c = _at(img, sx + int(u), sy + int(v))
-            if c == 0:
-                continue
-            if bevel:
-                c = 2
-                for k in range(bevel, 0, -1):
-                    for s, code in ((-k, 3), (k, 1)):
-                        uu = u + (hom[0, 0] + hom[0, 1]) * s / d
-                        vv = v + (hom[1, 0] + hom[1, 1]) * s / d
-                        if uu < 0 or vv < 0 or uu >= w or vv >= h or _at(img, sx + int(uu), sy + int(vv)) == 0:
-                            c = code
-            for l in range(la, lb):
-                px[y, x, l] = c
+@njit(cache=True, nogil=True, inline="always", error_model="numpy")
+def _undo(px, py, ax, ay, bx, by, cx, cy, dx, dy):
+    """Where a point is inside four corners, across and down from 0 to 1, or -1 if it is outside."""
+    k1x, k1y = cx - dx + ax - bx, cy - dy + ay - by
+    k4x, k4y, k5x, k5y = bx - ax, by - ay, dx - ax, dy - ay
+    qx, qy = px - ax, py - ay
+    b = (ax - dx) * k4y - (ay - dy) * k4x - (k1x * qy - k1y * qx)
+    c = qx * k4y - qy * k4x
+    root = b * b - 4 * (k1x * k5y - k1y * k5x) * c
+    if root < 0:
+        return -1.0, -1.0
+    root = np.sqrt(root)
+    for way in (root, -root):
+        v = -2 * c / (b + way)
+        ex, ey = qx - k5x * v, qy - k5y * v
+        u = (ex * ex + ey * ey) / ((k4x + k1x * v) * ex + (k4y + k1y * v) * ey)
+        if 0 < u < 1 and 0 < v < 1:
+            return u, v
+    return -1.0, -1.0
 
 
-@njit(cache=True, nogil=True)
-def _at(img, u, v):
-    if u < 0 or v < 0 or v >= img.shape[0] or u >= img.shape[1]:
-        return 0
-    return img[v, u]
+QUAD = 17       # job columns: image, left, top, width, height, four corners as x and y, first layer, last, colour, bevel
 
 
-@njit(cache=True, nogil=True)
-def warp_soft(px, hom, img, w, h, sx, sy, dp, thick, exponent, round_, x0, y0, x1, y1):
-    """Soft props store a height map in green; the slope of it gives light and shadow."""
-    for y in range(y0, y1):
-        for x in range(x0, x1):
-            fx, fy = x + 0.5, y + 0.5
-            d = hom[2, 0] * fx + hom[2, 1] * fy + hom[2, 2]
-            if d == 0:
+@njit(cache=True, nogil=True, parallel=True, error_model="numpy")
+def stretch(px, jobs, atlas, off, aw, ah, x0, y0, x1, y1):
+    """Paint pieces of pictures into any four corners. colour: 0 = from the picture, 16 = remove what is there."""
+    bands = 16
+    step = (y1 - y0 + bands - 1) // bands
+    for band in prange(bands):
+        by0 = y0 + band * step
+        by1 = min(y1, by0 + step)
+        for n in range(jobs.shape[0]):
+            j = jobs[n]
+            ax, ay, bx, by, cx, cy, dx, dy = j[5], j[6], j[7], j[8], j[9], j[10], j[11], j[12]
+            ya = max(by0, int(np.floor(min(ay, by, cy, dy))))
+            yb = min(by1, int(np.ceil(max(ay, by, cy, dy))))
+            if ya >= yb:
                 continue
-            u = int((hom[0, 0] * fx + hom[0, 1] * fy + hom[0, 2]) / d)
-            v = int((hom[1, 0] * fx + hom[1, 1] * fy + hom[1, 2]) / d)
-            if u < 0 or v < 0 or u >= w or v >= h or sy + v >= img.shape[0] or sx + u >= img.shape[1]:
+            xa = max(x0, int(np.floor(min(ax, bx, cx, dx))))
+            xb = min(x1, int(np.ceil(max(ax, bx, cx, dx))))
+            if xa >= xb:
                 continue
-            g = int(img[sy + v, sx + u])
-            if g == 0:
+            if (bx - ax) ** 2 + (by - ay) ** 2 < 0.1:       # the renderer opens up corners that touch
+                far = np.sqrt((cx - bx) ** 2 + (cy - by) ** 2)
+                if far > 0:
+                    bx, by = bx + (cx - bx) / far * 0.25, by + (cy - by) / far * 0.25
+            img = int(j[0])
+            base, w, h = off[img], aw[img], ah[img]
+            la, lb, colour, bevel = int(j[13]), int(j[14]), int(j[15]), int(j[16])
+            for y in range(ya, yb):
+                for x in range(xa, xb):
+                    c = 0
+                    s, t = _undo(x + 0.5, y + 0.5, ax, ay, bx, by, cx, cy, dx, dy)
+                    if s > 0:
+                        u, v = int(np.floor(j[1] + s * j[3])), int(np.floor(j[2] + t * j[4]))
+                        if 0 <= u < w and 0 <= v < h:
+                            c = atlas[base + v * w + u]
+                    if c == 0:
+                        continue
+                    if bevel:
+                        c = 2
+                        for k in range(1, bevel + 1):
+                            for side in range(6):
+                                # dark where the shape ends below or to the right of here, light where it ends above
+                                way = k if side < 3 else -k
+                                ox, oy = (0 if side % 3 == 1 else way), (0 if side % 3 == 2 else way)
+                                s, t = _undo(x + ox + 0.5, y + oy + 0.5, ax, ay, bx, by, cx, cy, dx, dy)
+                                full = False
+                                if s > 0:
+                                    u, v = int(np.floor(j[1] + s * j[3])), int(np.floor(j[2] + t * j[4]))
+                                    full = 0 <= u < w and 0 <= v < h and atlas[base + v * w + u] > 0
+                                if not full:
+                                    c = 1 if side < 3 else 3
+                    if colour:
+                        c = colour & 15
+                    for l in range(la, lb):
+                        px[y, x, l] = c
+
+
+NO_TONES = np.zeros((1, 1, 1), np.uint8)
+
+
+@njit(cache=True, nogil=True, error_model="numpy")
+def place(quad, x, y, w, h, wide, high):
+    """Put a part of a picture into four corners, on a sheet of its own.
+
+    Returns the sheet and where its corner goes. The sheet has the place of every pixel in the picture, or -1 for none.
+    """
+    ax, ay, bx, by, cx, cy, dx, dy = quad
+    left, top = min(ax, bx, cx, dx), min(ay, by, cy, dy)
+    sheet = np.full((int(max(ay, by, cy, dy) - top + 0.5), int(max(ax, bx, cx, dx) - left + 0.5)), -1, np.int64)
+    for b in range(sheet.shape[0]):
+        for a in range(sheet.shape[1]):
+            s, t = _undo(left + a + 0.5, top + b + 0.5, ax, ay, bx, by, cx, cy, dx, dy)
+            if s > 0:
+                u, v = int(np.floor(x + s * w)), int(np.floor(y + t * h))
+                if 0 <= u < wide and 0 <= v < high:
+                    sheet[b, a] = v * wide + u
+    return sheet, int(np.floor(left + 0.5)), int(np.floor(top + 0.5))
+
+
+@njit(cache=True, nogil=True, inline="always")
+def _height(sheet, img, x, y):
+    if 0 <= y < sheet.shape[0] and 0 <= x < sheet.shape[1] and sheet[y, x] >= 0:
+        r, g, b = img[sheet[y, x]]
+        if r != 255 or g != 255 or b != 255:
+            return g / 255.0
+    return 0.0
+
+
+@njit(cache=True, nogil=True, error_model="numpy")
+def soft(px, sheet, left, top, img, dp, thick, look, codes, dc, tone, below, x0, y0, x1, y1):
+    """Props with a height map in green, blue as light and shadow, and red where there is no thickness.
+
+    look: contour power, round, shade by slope, how far to look for it, limit for light, power of the height for that,
+    limit for shadow. codes: shadow, normal, light. tone: painted colour of each picture pixel, below places further on.
+    """
+    power, round_, by_slope, far, light, high, shadow = look
+    for b in range(max(0, y0 - top), min(sheet.shape[0], y1 - top)):
+        for a in range(max(0, x0 - left), min(sheet.shape[1], x1 - left)):
+            at = sheet[b, a]
+            if at < 0:
                 continue
-            a = int(img[sy + max(0, v - 1), sx + max(0, u - 1)])
-            b = int(img[min(img.shape[0] - 1, sy + v + 1), min(img.shape[1] - 1, sx + u + 1)])
-            slope = (b - a) / 255.0
-            c = 3 if slope > 0.04 else (1 if slope < -0.09 else 2)
-            depth = (1 - g / 255.0) ** exponent
-            first = dp + int(depth * thick)
-            last = dp + (thick - int(depth * thick) if round_ else thick)
-            for l in range(max(0, first), min(30, max(first + 1, last))):
-                px[y, x, l] = c
+            red, green, blue = img[at]
+            if green == 0 or (red == 255 and green == 255 and blue == 255):
+                continue
+            g, red = green / 255.0, red / 255.0
+            c = codes[1]
+            if not by_slope:
+                c = codes[2] if blue > 170 else codes[0] if blue < 85 else c
+            else:
+                slope = 0.0
+                for k in range(1, int(far) + 1):
+                    for ox, oy in ((k, 0), (k, k), (0, k)):
+                        slope += _height(sheet, img, a + ox, b + oy) - _height(sheet, img, a - ox, b - oy)
+                slope = slope / (far * 3) * (1 - red) * 10
+                c = codes[2] if slope * g ** high > light else codes[0] if -slope > shadow else c
+            less = (1 - g) ** power * thick
+            first, last = dp + less, float(dp + thick)
+            if round_:
+                first, last = dp + less / 2, last - less / 2
+            first, last = first + (dp + less - first) * red, last + (dp + less - last) * red
+            colour = 0
+            if dc.shape[0] > 1:
+                colour = tone[0] if tone.size == 1 else tone[at + below] if at + below < tone.size else 0
+            for l in range(max(0, min(29, int(first + 0.5))), max(0, min(29, int(last + 0.5))) + 1):
+                px[top + b, left + a, l] = c
+                if colour:
+                    dc[top + b, left + a, l] = colour
+
+
+@njit(cache=True, nogil=True, error_model="numpy")
+def carve(px, sheet, left, top, img, dp, thick, x0, y0, x1, y1):
+    """Cut a hole, deeper where the picture is darker. The rim gets light and shadow."""
+    for y in range(max(y0, top), min(y1, top + sheet.shape[0])):
+        for x in range(max(x0, left), min(x1, left + sheet.shape[1])):
+            at = sheet[y - top, x - left]
+            if at < 0 or (img[at, 0] == 255 and img[at, 1] == 255 and img[at, 2] == 255):
+                continue
+            painted = False
+            for l in range(max(0, min(29, int(dp + thick * (1 - img[at, 1] / 255.0) + 0.5))), dp - 1, -1):
+                if px[y, x, l] == 0:
+                    continue
+                px[y, x, l] = 0
+                if painted:
+                    continue
+                painted = True
+                for sign, colour in ((-1, 1), (1, 3)):
+                    for ox, oy in ((1, 0), (1, -1), (0, 1), (2, 0), (2, -2), (0, 2)):
+                        a, b = x + ox * sign, y + oy * sign
+                        if x0 <= a < x1 and y0 <= b < y1 and px[b, a, l]:
+                            px[b, a, l] = colour
 
 
 @njit(cache=True, nogil=True, parallel=True)
@@ -327,8 +440,11 @@ def unlight(px):
 
 
 @njit(cache=True, nogil=True, parallel=True)
-def compose(px, out, left, top, camx, camy, corners, lut, sky):
-    """Flatten the sublayers with the same perspective the game render has for this camera."""
+def compose(px, dc, out, left, top, camx, camy, corners, lut, sky):
+    """Flatten the sublayers with the same perspective the game render has for this camera.
+
+    dc: which painted colour each pixel has, 0 for none, or NO_TONES.
+    """
     H, W = px.shape[0], px.shape[1]
     oh, ow = out.shape
     bent = False
@@ -360,6 +476,8 @@ def compose(px, out, left, top, camx, camy, corners, lut, sky):
                 p = px[y, x, l]
                 if p:
                     c = lut[l, p >> 7, p & 15]
+                    if dc.shape[0] > 1 and dc[y, x, l] and p & 15 < 4:
+                        c |= 8 << 8 | (255 - np.uint32(dc[y, x, l])) << 16      # the way a render stores it
                     break
             out[j, i] = c
 

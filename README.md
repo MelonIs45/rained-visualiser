@@ -33,8 +33,8 @@ The bottom bar lists anything in the room that isn't drawn accurately. Until the
 
 - **Effects:** only Slime, DarkSlime and BlackGoo are drawn. Plants, rust, erosion and so on are missing.
 - **Materials:** pipes, trash, dirt and random machines are drawn as plain Standard blocks.
-- **Ropes, wires and tubes** are plain lines.
-- Random details (slime drips, tile variations) land in different places from the real render.
+- **Props:** all kinds are drawn, including ropes, decals and holes, and the random ones end up in the same places as in the real render. A picture with very many colours gets slightly rounded ones.
+- Random details of effects and tiles (slime drips, tile variations) land in different places from the real render.
 
 ## What the settings panel previews
 
@@ -94,7 +94,7 @@ The room has to be in your mod already. Each exit gets a number on the picture (
 - `plugin/live-preview.lua` is copied to Rained's `scripts/autoload` folder. While the window is open, it writes changed cells, the view position and level snapshots to `live/`. It never writes to your level files or marks them as saved. To remove the live link, delete that copy.
 - `undokeys.py` checks whether Rained's undo or redo shortcut is pressed, so the preview can follow an undo of light and effects, which Rained doesn't report to scripts. It checks only those keys, only while Rained is the window in front, and stores nothing.
 - `roomlinks.py`, `linkspanel.py` and `roommap.py` handle the links between rooms, `regionmap.py` is the region map, `roomsender.py` and `senddialog.py` render rooms for the mod, and `progress.py` is the green line. `sent.json` notes what was last sent, to tell which rooms have changed.
-- `roomsettings.py` and `settingspanel.py` handle the game's room settings, `level.py` reads the level files, `renderer.py` and `kernels.py` draw the estimate, and `rained_visualiser.py` is the window.
+- `roomsettings.py` and `settingspanel.py` handle the game's room settings, `level.py` reads the level files, `renderer.py`, `propdraw.py` and `kernels.py` draw the estimate, and `rained_visualiser.py` is the window.
 - The real render briefly puts `zz_rained_visualiser_tmp` files in Rained's `Data/Levels` folder, then deletes them.
 - The `.exe` keeps its prepared drawing code in `%LOCALAPPDATA%\numba`. It is safe to delete: the next start is just slower.
 - `runscript.py` runs a mod's `make_map.py` for the `.exe`, which has no separate Python.
