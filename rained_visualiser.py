@@ -52,6 +52,7 @@ except ImportError:
 
 from linkspanel import LinksPanel, MapMaker  # noqa: E402  (needs Qt)
 from progress import TIMES, Progress, ProgressLine, render  # noqa: E402
+from regionmap import RegionWindow  # noqa: E402
 from roommap import draw_spot  # noqa: E402
 from senddialog import SendDialog  # noqa: E402
 from settingspanel import SettingsPanel  # noqa: E402
@@ -686,6 +687,9 @@ class Window(QMainWindow):
         self.links_button.setCheckable(True)
         self.send_button = QPushButton("Send to mod")
         self.send_button.setToolTip("Render the room as it is in the editor now, and put it in your mod")
+        self.region_button = QPushButton("Region map")
+        self.region_button.setToolTip("Show every room of the region and how they are linked")
+        self.region_window = None
         self.batch_button = QPushButton("Send changed")
         self.batch_button.setToolTip("Choose several saved rooms to render and put in your mod")
         self.sender, self.send_wait, self.send_start = None, 0, 0
@@ -710,8 +714,8 @@ class Window(QMainWindow):
                              lambda: self.mode.setCurrentIndex(Canvas.FREE), lambda i: self.links_panel.choose(i))
 
         rows = []
-        for widgets in ((self.mode, self.palette_box, self.panel_button, self.save_button, self.top_box),
-                        (self.links_button, self.send_button, self.batch_button, self.pipe_box, self.real_box)):
+        for widgets in ((self.mode, self.palette_box, self.panel_button, self.save_button, self.pipe_box),
+                        (self.links_button, self.region_button, self.send_button, self.batch_button, self.real_box)):
             row = QHBoxLayout()
             row.setContentsMargins(8, 4, 8, 0)
             row.setSpacing(12)
@@ -727,7 +731,11 @@ class Window(QMainWindow):
         box.addWidget(self.line)
         for row in rows:
             box.addLayout(row)
-        box.addWidget(self.status)
+        low = QHBoxLayout()
+        low.setContentsMargins(0, 0, 8, 0)
+        low.addWidget(self.status, 1)
+        low.addWidget(self.top_box)
+        box.addLayout(low)
         body = QWidget()
         body.setLayout(box)
         self.setCentralWidget(body)
@@ -762,6 +770,7 @@ class Window(QMainWindow):
         self.save_button.clicked.connect(self._save_room)
         self.send_button.clicked.connect(self._send)
         self.batch_button.clicked.connect(self._send_batch)
+        self.region_button.clicked.connect(self._open_region)
         self.pipe_box.toggled.connect(self._pipes)
         self.top_box.toggled.connect(self._on_top)
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, settings["on_top"])
@@ -787,6 +796,7 @@ class Window(QMainWindow):
                 self._room_changed()
             if self.links_button.isChecked():
                 self._show_links()          # the mod's files may have changed
+            self._show_region()
         if self.note and time.time() > self.note:
             self.note = 0
             self.status.setText(self.worker_status)
@@ -872,10 +882,16 @@ class Window(QMainWindow):
         info = self.canvas.info
         if not info or not self.room:
             return
-        level, room = info["level"], self.room
+        level = info["level"]
         self.links_version = level.name, info["version"]
+        links, exits = self._links_of_room()
+        self.links_panel.show_room(links, level.name, exits)
+        self._links_changed()
+
+    def _links_of_room(self):
+        """(links of the open room's region or None if no mod has the room, exits of the room as it is now)"""
+        level, room, links = self.canvas.info["level"], self.room, None
         exits = roomlinks.level_exits(level, self.worker.renderer.follow)
-        links = None
         folder = os.path.basename(os.path.dirname(room.path)).lower() if room.path else ""
         if folder.endswith("-rooms"):
             key = roomsettings.mod_name(room.game_dir, room.path), folder[:-len("-rooms")]
@@ -885,8 +901,36 @@ class Window(QMainWindow):
             links.refresh()
             links.saw(level.name, exits, roomlinks.level_map(level))
             links.fit(level.name, exits)
-        self.links_panel.show_room(links, level.name, exits)
-        self._links_changed()
+        return links, exits
+
+    def _open_region(self):
+        if not self.region_window:
+            self.region_window = RegionWindow()
+        self.region_window.show()
+        self.region_window.raise_()
+        self.region_window.activateWindow()
+        self._show_region()
+
+    def _show_region(self):
+        """Keep the region map up to date while it is open."""
+        if not self.region_window or not self.region_window.isVisible() or not self.canvas.info or not self.room:
+            return
+        name, game = self.canvas.info["level"].name, self.settings["game_dir"]
+        links, text = self._links_of_room()[0], ""
+        if not links:           # the room isn't in a mod yet, but the rest of its region can be shown
+            region = roomsender.region_of(name)
+            if not game:
+                text = "Rain World wasn't found. Click Save to room to choose its folder first."
+            elif not roomsender.region_exists(game, region):
+                text = f"{name} isn't named after a region, like su_fan1 is for Outskirts, so there's no map to show."
+            else:
+                mods = roomsender.mods_for(game, region)
+                key = os.path.basename(mods[0]) if mods else "", region
+                if key not in self.links:
+                    self.links[key] = roomlinks.RoomLinks(game, *key)
+                links = self.links[key]
+                links.refresh()
+        self.region_window.show_region(links, name, text)
 
     def _links_changed(self):
         """Put the exit numbers on the picture while the panel is open."""
@@ -897,6 +941,7 @@ class Window(QMainWindow):
                 x, y = e.spot
                 badges.append(((x + left) * 20 + 10, (y + top) * 20 + 10, str(i + 1),
                                bool(p.links and p.links.target(p.room, i)), bool(p.links) and i == p.active))
+        self._show_region()
         if badges != self.canvas.badges:
             self.canvas.badges = badges
             self.canvas.update()
@@ -1328,6 +1373,8 @@ class Window(QMainWindow):
             if answer == b.Cancel or answer == b.Save and not all([self._save_links(k) for k in unsaved]):
                 e.ignore()
                 return
+        if self.region_window:
+            self.region_window.close()
         self.batch.clear()
         if self.sender:
             self.sender.cancel()

@@ -267,6 +267,8 @@ class RoomLinks:
         name = name.lower()
         paths = [os.path.join(self.mod, "world", self.region + "-rooms", name + ".txt"),
                  os.path.join(self.game, "world", self.region + "-rooms", name + ".txt")]
+        if name.startswith("gate"):
+            paths += [os.path.join(p, "world", "gates", name + ".txt") for p in (self.mod, self.game)]
         path = next((p for p in paths if os.path.isfile(p)), None)
         if not path:
             return None
@@ -289,6 +291,14 @@ class RoomLinks:
             return self.seen[name]
         exits = self.exits_in_file(name)
         return (exits, self._from_file(name, self.maps, file_map)) if exits is not None and len(exits) == n else None
+
+    def picture(self, name):
+        """(exits, map, do they match its links) of any room of the region, or None if it has no file."""
+        found = self.layout(name)
+        if found:
+            return *found, True
+        exits = self.exits_in_file(name)
+        return None if exits is None else (exits, self._from_file(name, self.maps, file_map), False)
 
     def _mouths(self, name, height):
         """{other room: where the pipe to it opens} for a room, as noted on the in-game map."""

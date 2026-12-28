@@ -17,6 +17,17 @@ COLOURS[roomlinks.PIPE] = 150, 92, 72
 TITLE, SPOT, TALLEST = 22, 20, 260
 
 
+def crop(tiles, exits):
+    """A picture of a room without the solid rock around it: (tiles left out on the left, at the top, QImage)"""
+    h, w = tiles.shape
+    ys, xs = np.nonzero(tiles != roomlinks.SOLID)
+    xs, ys = [*xs, *(e.spot[0] for e in exits)] or [0, w - 1], [*ys, *(e.spot[1] for e in exits)] or [0, h - 1]
+    left, top = int(max(0, min(xs) - 2)), int(max(0, min(ys) - 2))
+    rgb = np.ascontiguousarray(COLOURS[tiles[top:min(h, max(ys) + 3), left:min(w, max(xs) + 3)]])
+    image = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.shape[1] * 3, QImage.Format.Format_RGB888)
+    return left, top, image.copy()      # the copy owns its pixels
+
+
 def draw_spot(painter, centre, text, colour, size=22, ring=False):
     """One numbered exit."""
     spot = QRectF(0, 0, size, size)
@@ -43,15 +54,7 @@ class RoomMap(QWidget):
         if tiles is not self.tiles:
             self.tiles = tiles
             if tiles is not None:
-                # leave out the solid rock around the room, so the rest is bigger
-                h, w = tiles.shape
-                ys, xs = np.nonzero(tiles != roomlinks.SOLID)
-                xs, ys = [*xs, *(e.spot[0] for e in exits)], [*ys, *(e.spot[1] for e in exits)]
-                self.left, self.top = max(0, min(xs) - 2), max(0, min(ys) - 2)
-                part = tiles[self.top:min(h, max(ys) + 3), self.left:min(w, max(xs) + 3)]
-                self.rgb = np.ascontiguousarray(COLOURS[part])
-                self.image = QImage(self.rgb.data, part.shape[1], part.shape[0], part.shape[1] * 3,
-                                    QImage.Format.Format_RGB888)
+                self.left, self.top, self.image = crop(tiles, exits)
         self._fit()
         self.update()
 
