@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+live/
+previous/
+cache/
+build/
+dist/
+*.spec
+settings.json
+HANDOFF.md

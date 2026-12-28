@@ -1,0 +1,4 @@
+PyQt6>=6.8
+numpy>=2
+numba>=0.61
+pillow>=11

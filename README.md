@@ -1,0 +1,94 @@
+# Rained visualiser
+
+A window that shows roughly what the Rain World room you're editing in [Rained](https://github.com/pkhead/rained) will look like in the game, updating as you edit.
+
+![The preview window showing a room, with its pipe lines and two rows of buttons below](images/window.png)
+
+## Use it
+
+You need Windows and Rained. It was made with Rained 2.5.1. Rain World itself is only needed for the room settings, the links and sending rooms to a mod.
+
+1. Download the zip from [Releases](https://github.com/MelonIs45/rained-visualiser/releases/latest), unzip it anywhere you can write to, and run `Rained visualiser.exe`. Windows may warn you that it doesn't know the program, because it isn't signed. You can also [run it from source](#running-from-source).
+2. The first time only: choose the folder that contains `Rained.exe`. The first picture can take a minute, while the drawing code is prepared. After that it starts quickly.
+3. The first time only: in Rained, click **Tools > Reload Scripts**, so it loads the live link. Do the same if the bottom bar says Rained has an old script.
+
+Keep both open. The bottom bar says `live` when unsaved edits are coming through. Without the live link it shows the last level you opened, and refreshes when you save.
+
+- **Follow Rained's view** shows the same area as your editor. **Game camera** shows exactly one game screen. Drag or scroll for a free view.
+- **Palette** is the game palette number. It starts at the one the room has in the game.
+- **Room settings** opens a panel with the settings the game reads for the room. Changes show in the picture but aren't saved. Bold means unsaved, and `↺` goes back to the default, which usually comes from the region's template.
+- **Save to room** writes the changes to the room's settings file in your mod (`<room>_settings.txt`). Every other line stays as it was. To see it in the game, load the room again.
+- **Room links** opens a panel for choosing where each exit leads. See below.
+- **Send to mod** renders the room and puts it in your mod. See below.
+- **Pipe lines** shows the route of every pipe and the symbol in its entrance: an arrow for a pipe within the room, three bars for a room exit. Dens have no symbol, as in the game. The lines are always lit here; in the game they are dark until a pulse or a creature runs along them.
+- **Real render when idle** runs Rained's own renderer in the background once you pause, then swaps the result in. It takes about 20 seconds and is cancelled if you edit again.
+
+To look at one file without the live link, drop a level's `.txt` onto the program, or run it with the path: `"Rained visualiser.exe" path\to\room.txt`
+
+## What the estimate leaves out
+
+The bottom bar lists anything in the room that isn't drawn accurately. Until the real render arrives:
+
+- **Effects:** only Slime, DarkSlime and BlackGoo are drawn. Plants, rust, erosion and so on are missing.
+- **Materials:** pipes, trash, dirt and random machines are drawn as plain Standard blocks.
+- **Ropes, wires and tubes** are plain lines.
+- Random details (slime drips, tile variations) land in different places from the real render.
+
+## What the settings panel previews
+
+![The Room settings panel open beside a room, with two unsaved changes in bold](images/room-settings.png)
+
+- **In the picture:** palette, fade palette, clouds, darkness, brightness, contrast, desaturation and hue. Clouds are one frozen moment; in the game they move.
+- **Only once the real render has arrived:** grime and the effect colours.
+- **Not shown:** rain, water, sound, random items and smooth terrain. You can still change and save them.
+- Effects, placed objects, sounds and triggers are for the game's dev tools. Some effects change how the room looks, and the preview doesn't show those.
+
+## Sending a room to your mod
+
+**Send to mod** renders every camera of the room as it is in the editor now, unsaved changes included, and replaces the copy in your mod. Click the button again to cancel. Your mod isn't touched until the render has worked.
+
+- A new room goes in `world/<region>-rooms`. Its name has to start with the region's code, like `su_fan3` for Outskirts.
+- If the exits changed, or the room isn't linked yet, **Room links** opens so you can sort that out. Otherwise the in-game map is updated.
+- Load the room again in the game to see it. If the links or the map changed, turn the mod off and on in Remix first.
+- The version it replaced is kept in the `previous` folder next to the program. Only the last one is kept.
+- It doesn't save your Rained project, so still save that yourself.
+
+## Linking rooms
+
+![The Room links panel, with the exits numbered on the picture](images/room-links.png)
+
+The room has to be in your mod already. Each exit gets a number on the picture (yellow is linked, grey is closed) and a list of rooms with a free exit.
+
+1. Pick where each exit leads. The other room is changed to match.
+2. **Save links** writes `world_<region>.txt` in your mod, then runs the mod's `make_map.py`, if it has one, to update the in-game map.
+3. Turn the mod off and on in Remix.
+
+- If you add, move or remove a pipe in Rained, the links follow their pipes, and the panel shows what needs saving.
+- The number of exits in the world file must match the rendered room in your mod. The panel warns you when it doesn't: click **Send to mod**, then **Save links**.
+- The game's own rooms are only offered if they have a free exit. Gates aren't offered, and two rooms can only be linked once.
+
+## How it works
+
+- `plugin/live-preview.lua` is copied to Rained's `scripts/autoload` folder. While the window is open, it writes changed cells, the view position and level snapshots to `live/`. It never writes to your level files or marks them as saved. To remove the live link, delete that copy.
+- `undokeys.py` checks whether Rained's undo or redo shortcut is pressed, so the preview can follow an undo of light and effects, which Rained doesn't report to scripts. It checks only those keys, only while Rained is the window in front, and stores nothing.
+- `roomlinks.py` and `linkspanel.py` handle the links between rooms, and `roomsender.py` renders rooms for the mod.
+- `roomsettings.py` and `settingspanel.py` handle the game's room settings, `level.py` reads the level files, `renderer.py` and `kernels.py` draw the estimate, and `rained_visualiser.py` is the window.
+- The real render briefly puts `zz_rained_visualiser_tmp` files in Rained's `Data/Levels` folder, then deletes them.
+- `runscript.py` runs a mod's `make_map.py` for the `.exe`, which has no separate Python.
+
+## Running from source
+
+You need Python 3.12 or newer. In this folder:
+
+```
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+```
+
+Then double-click `Rained visualiser.bat`. `build.bat` makes the `.exe`.
+
+## Licence
+
+[GPL-3.0](LICENSE). The download includes [PyQt6](https://www.riverbankcomputing.com/software/pyqt/) and Qt, NumPy, Numba and Pillow, which have their own licences.
+
+This is a fan-made tool. It isn't connected to Videocult or to Rained, and contains no files from the game.

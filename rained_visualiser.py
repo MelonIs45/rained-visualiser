@@ -1,0 +1,1216 @@
+"""Live preview window for Rained: shows roughly what the room you are editing will look like in the game.
+
+    python rained_visualiser.py                 follow whatever is open in Rained
+    python rained_visualiser.py path/to/room.txt    show one level file, and refresh when it is saved
+"""
+import copy
+import ctypes
+import glob
+import json
+import math
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+if len(sys.argv) == 3 and sys.argv[1] == "--run-script":
+    # the .exe has no separate Python, so it runs a mod's map script itself
+    from runscript import run
+    sys.exit(run(sys.argv[2]))
+
+import numpy as np
+from PIL import Image
+
+import roomlinks
+import roomsender
+import roomsettings
+
+PROGRAM = os.path.dirname(os.path.abspath(__file__))
+FROZEN = getattr(sys, "frozen", False)          # running as the downloaded .exe
+HERE = os.path.dirname(sys.executable) if FROZEN else PROGRAM       # settings and the live link's files go here
+if FROZEN:
+    os.environ.setdefault("NUMBA_CACHE_DIR", os.path.join(HERE, "cache"))
+VENV_PYTHON = os.path.join(HERE, ".venv", "Scripts", "python.exe")
+try:
+    from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer
+    from PyQt6.QtGui import QColor, QImage, QPainter
+    from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
+                                 QMainWindow, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget)
+except ImportError:
+    # Qt lives in this project's own environment; hop over to it when started with the normal Python
+    if __name__ != "__main__" or os.path.normcase(sys.executable) == os.path.normcase(VENV_PYTHON) \
+            or not os.path.isfile(VENV_PYTHON):
+        raise
+    sys.exit(subprocess.call([VENV_PYTHON, os.path.abspath(__file__)] + sys.argv[1:]))
+
+from linkspanel import LinksPanel, MapMaker  # noqa: E402  (needs Qt)
+from settingspanel import SettingsPanel  # noqa: E402
+from undokeys import UndoKeys  # noqa: E402
+
+LIVE = os.path.join(HERE, "live")
+SETTINGS = os.path.join(HERE, "settings.json")
+RENDER_NAME = "zz_rained_visualiser_tmp"       # name used for the real renders this window asks for
+CAMERA_W, CAMERA_H = 1400, 800
+LINK_VERSION = 2        # VERSION in plugin/live-preview.lua
+SAVE_SETTLE = 0.15      # seconds a level's files must stay the same before they are read
+SAVE_TIMEOUT = 5        # seconds a level's file may be missing before moving on to another level
+
+DEFAULTS = {"rained_dir": "", "palette": 0, "real_render": True,
+            "real_render_delay": 2.5, "on_top": False, "view": 0, "pipes": True, "game_dir": "", "panel": False,
+            "links_panel": False}
+
+
+def load_settings():
+    s = dict(DEFAULTS)
+    try:
+        with open(SETTINGS, encoding="utf-8") as f:
+            s.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    return s
+
+
+def rained_preferences(rained_dir):
+    try:
+        with open(os.path.join(rained_dir, "config", "preferences.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def editor_canvas_size(rained_dir):
+    """Size of Rained's level view, from its saved window layout."""
+    try:
+        with open(os.path.join(rained_dir, "config", "imgui.ini"), encoding="utf-8") as f:
+            m = re.search(r"\[Window\]\[Level\][^\[]*?Size=(\d+),(\d+)", f.read())
+        return int(m.group(1)) - 16, int(m.group(2)) - 80
+    except (OSError, AttributeError):
+        return 1600, 900
+
+
+def install_script(rained_dir):
+    """Put the live link in Rained's autoload folder. Returns True if it was added or changed."""
+    with open(os.path.join(PROGRAM, "plugin", "live-preview.lua"), encoding="utf-8") as f:
+        text = f.read().replace("@LIVE_DIR@", LIVE.replace("\\", "/") + "/")
+    target = os.path.join(rained_dir, "scripts", "autoload", "live-preview.lua")
+    try:
+        with open(target, encoding="utf-8") as f:
+            if f.read() == text:
+                return False
+    except OSError:
+        pass
+    with open(target, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    return True
+
+
+def read_text(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+class Look:
+    """The room settings that change the picture."""
+
+    def __init__(self, room=None, palette=0):
+        get = room.get if room else lambda name: {"Palette": palette}.get(name, 0)
+        self.palette, self.fade = get("Palette"), room.fade() if room else None
+        self.colours = get("EffectColorA"), get("EffectColorB")
+        self.clouds, self.grime = get("Clouds"), get("Grime")
+        self.darkness, self.brightness, self.contrast, self.desaturation, self.hue = (
+            get(n) for n in roomsettings.SCREEN_EFFECTS)
+        self.mod = roomsettings.mod_name(room.game_dir, room.path) if room and room.path else None
+
+    def __eq__(self, other):
+        return isinstance(other, Look) and self.__dict__ == other.__dict__
+
+
+def palette_path(rained_dir, game_dir, number, mod=None):
+    path = roomsettings.find_asset(game_dir, "palettes", f"palette{number}.png", first=mod) \
+        or os.path.join(rained_dir, "assets", "palettes", f"palette{number}.png")
+    return path if os.path.isfile(path) else None
+
+
+def png_complete(path):
+    """False while a PNG is missing or only partly written."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(-12, os.SEEK_END)
+            return f.read()[4:8] == b"IEND"
+    except OSError:
+        return False
+
+
+class Worker(threading.Thread):
+    """Watches for changes, redraws the estimate, and starts real renders when things go quiet."""
+
+    def __init__(self, settings, level_path=None):
+        super().__init__(daemon=True)
+        self.settings, self.fixed_path = settings, level_path
+        self.out = queue.Queue()        # (kind, value) messages for the window
+        self.stop = threading.Event()
+        self.look = Look(palette=settings["palette"])
+        self.pictures = {}              # small image files that have been read
+        self.pipes = settings["pipes"]
+        self.real_on = settings["real_render"]
+        self.sending = False            # a room is being rendered for the mod, so leave the processor to that
+        self.centre = None              # middle of the view, used to choose the camera
+        self.live = False
+        self.link_stopped = False       # the script in Rained reported an error
+        self.link_old = False           # Rained still runs an earlier version of the script
+        self.seconds = 0
+        self.version = 0
+        self.level = self.source = None
+        self.snap = None                # id of the snapshot the level came from
+        self.delta_pos = 0
+        self.file_path = self.file_time = None      # the saved file being shown, and its state when it was read
+        self.file_seen = (None, 0)                  # latest state of the file, and when it became so
+        self.file_gone = None                       # when that file went missing
+        self.last_change = 0
+        self.real_done = None
+        self.real_proc = None
+        self.real_thread = None
+
+    def run(self):
+        try:
+            self._run()
+        except Exception:
+            traceback.print_exc()
+            self.out.put(("status", "Stopped: " + traceback.format_exc().strip().splitlines()[-1]))
+
+    def _run(self):
+        self.out.put(("status", "Starting (the very first start takes up to a minute)..."))
+        import level
+        import renderer
+        rained = self.settings["rained_dir"]
+        self.data_dir = rained_preferences(rained).get("dataPath") or os.path.join(rained, "Data")
+        self.code_table, self.pipe_colours = renderer.code_table(), renderer.pipe_colours
+        self.renderer = renderer.Renderer(renderer.Assets(rained, self.data_dir))
+        self.reader = level.LevelReader()
+        self._warm_up()
+
+        os.makedirs(LIVE, exist_ok=True)
+        for pattern in ("snap_*", "delta_*", "latest.txt", "view.txt", "error.txt", "refresh.txt"):
+            for f in glob.glob(os.path.join(LIVE, pattern)):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+        self._clean_levels()            # in case an earlier run was killed halfway
+        roomsender.clean(self.data_dir)
+        session, beat, shown_view, shown, shown_look, drawn = int(time.time() * 1000), 0, "", None, None, None
+
+        while not self.stop.is_set():
+            now = time.time()
+            if now - beat > 1 and not self.fixed_path:
+                beat = now
+                with open(os.path.join(LIVE, "viewer.on"), "w") as f:
+                    f.write(f"{int(now)} {session}")
+            try:
+                changed = (not self.fixed_path and self._read_live()) or (not self.live and self._read_file())
+            except (OSError, ValueError, IndexError, KeyError) as e:
+                changed = False
+                if isinstance(e, ValueError) and not self.live:
+                    self.out.put(("status", f"Can't show this level: {e}"))
+            if self.live:
+                try:
+                    text = read_text(os.path.join(LIVE, "view.txt"))
+                    if text.endswith("END\n") and text != shown_view:
+                        shown_view = text
+                        self.out.put(("view", [float(v) for v in text.split()[:3]]))
+                        old = f" v{LINK_VERSION} END" not in text
+                        if old != self.link_old:
+                            self.link_old = old
+                            self._status()
+                except (OSError, ValueError):
+                    pass
+            if self.level is None:
+                time.sleep(0.05)
+                continue
+            if changed:
+                self.version += 1
+                self.last_change = now
+                self._stop_real()
+                self.renderer.update(self.level)
+            camera = self._camera()
+            look, pipes = self.look, self.pipes
+            if (self.version, camera) != drawn:
+                drawn = (self.version, camera)
+                codes, left, top = self.renderer.picture(camera, self.code_table, 0xffffff)
+                lines, symbols = self.renderer.pipe_lines(camera), self.renderer.pipe_symbols(camera)
+            key = drawn + (pipes,)
+            if key != shown or look != shown_look:
+                shown, shown_look = key, look
+                corner = self.level.cameras[camera]
+                out, pipe_colours = self._shade(codes, left - corner[0], top - corner[1], look, camera)
+                if pipes:
+                    self._paint(out, left, top, lines, pipe_colours[0])
+                    self._paint(out, left, top, symbols, pipe_colours[1])
+                self.out.put(("picture", {"pixels": out, "left": left, "top": top, "level": self.level,
+                                           "camera": corner, "index": camera, "version": self.version}))
+                self._emit_real(camera)
+                self._status(time.time() - now)
+            self._maybe_real(camera)
+            time.sleep(0.008)
+        self._stop_real()
+
+    def _warm_up(self):
+        """Load the compiled drawing code now, so the first edit isn't the slow one."""
+        import kernels as k
+        i32, area = np.zeros((2, 2), np.uint32), (0, 0, 20, 20)
+        px, goo = np.zeros((20, 20, 33), np.uint8), np.zeros((20, 20), np.uint8)
+        k.clear(px, *area)
+        k.blit(px, np.zeros((1, k.JOB), np.int64), *self.renderer.assets.lookup(), *area) \
+            if self.renderer.assets.image("pxl") >= 0 else None
+        k.merge_front(px, *area)
+        one, solid = np.ones((1, 1), np.float32), np.zeros((1, 1, 3), np.float32)
+        k.slime(px, one, solid, 0.5, 1.0, 0, 30, 0, 0, 0, 1, 1, *area)
+        k.dark_slime(px, one, solid, 0, 30, 0, 0, 0, 1, 1, *area)
+        k.black_goo(px, goo, one, 0, 0, *area)
+        lamp = np.zeros((320, 320), np.uint8)
+        k.light(px, lamp, goo, np.empty(lamp.shape, np.int8), 0.0, 1.0, 1)
+        k.unlight(px)
+        k.compose(px, i32.copy(), 0, 0, 0.0, 0.0, np.zeros((4, 2)), np.zeros((30, 2, 16), np.uint32), np.uint32(0))
+        k.shade(i32, i32.copy(), 0.0, 0.0, np.zeros((8, 32, 3)), np.zeros((256, 3)), np.zeros((64, 64)),
+                1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0)
+        k.show(np.empty((2, 2, 3), np.uint8), i32, 0, 0, i32, 0, 0, False, 0.0, 0.0, 1.0, np.zeros(4), 0, 0)
+
+    def _image(self, path):
+        if path not in self.pictures:
+            with Image.open(path) as im:
+                self.pictures[path] = np.array(im.convert("RGB"))
+        return self.pictures[path]
+
+    def _palette_image(self, number, look):
+        """A palette with the room's effect colours filled in, as the game does."""
+        rained, game = self.settings["rained_dir"], self.settings["game_dir"]
+        path = palette_path(rained, game, number, look.mod) or palette_path(rained, game, 0)
+        pal = self._image(path)[:8].copy()
+        colours = roomsettings.find_asset(game, "palettes", "effectcolors.png", first=look.mod)
+        if colours:
+            sheet = self._image(colours)
+            for row, c in ((2, look.colours[0]), (4, look.colours[1])):
+                if 0 <= c * 2 < sheet.shape[1] - 1:
+                    pal[row:row + 2, 30:32] = sheet[0:2, c * 2:c * 2 + 2]
+        return pal
+
+    def _shade(self, codes, ox, oy, look, camera, decals=None):
+        """Colour a picture with the room's settings. Returns it and the colours for pipe lines and symbols."""
+        import kernels
+        pal = self._palette_image(look.palette, look).astype(np.float64)
+        if look.fade and camera < len(look.fade[1]):
+            amount = min(1.0, max(0.0, look.fade[1][camera]))
+            pal += (self._palette_image(look.fade[0], look) - pal) * amount
+        noise = roomsettings.find_asset(self.settings["game_dir"], "palettes", "noise.png")
+        if noise:
+            noise = self._image(noise)[::-1, :, 0] / 255.0
+        else:
+            noise = np.random.default_rng(1).random((64, 64)) * 0.6 + 0.2
+        out = np.empty(codes.shape, np.uint32)
+        kernels.shade(codes, out, float(ox), float(oy), pal / 255, np.zeros((256, 3)) if decals is None else decals,
+                      np.ascontiguousarray(noise), 1.0 - 2 * look.clouds if look.clouds else 1.0, float(look.grime),
+                      1.0 - look.darkness, float(look.brightness), 1.0 + 2 * look.contrast, 1.0 - look.desaturation,
+                      2 * math.pi * look.hue)
+        return out, self.pipe_colours(pal)
+
+    @staticmethod
+    def _paint(out, left, top, pixels, colour):
+        """Colour some room pixels in a picture whose corner is at left, top."""
+        xs, ys = pixels[0] - left, pixels[1] - top
+        ok = (xs >= 0) & (ys >= 0) & (xs < out.shape[1]) & (ys < out.shape[0])
+        out[ys[ok], xs[ok]] = colour
+
+    def _camera(self):
+        cams = self.level.cameras
+        if self.centre is None or len(cams) == 1:
+            return 0
+        return min(range(len(cams)), key=lambda i: (cams[i][0] + CAMERA_W / 2 - self.centre[0]) ** 2
+                   + (cams[i][1] + CAMERA_H / 2 - self.centre[1]) ** 2)
+
+    # ---- input ---------------------------------------------------------------------------------------------------
+
+    def _read_live(self):
+        """Snapshots and cell changes sent by the script inside Rained."""
+        changed = False
+        stopped = os.path.exists(os.path.join(LIVE, "error.txt"))
+        if stopped:
+            if not self.link_stopped:
+                self.live, self.link_stopped, self.file_time = False, True, None    # go back to the saved file
+            return False
+        self.link_stopped = False
+        try:
+            text = read_text(os.path.join(LIVE, "latest.txt"))
+        except OSError:
+            return False
+        parts = text.rstrip("\n").split("\t")
+        if parts[-1] == "END" and parts[0] != self.snap:
+            base = os.path.join(LIVE, "snap_" + parts[0])
+            lv = self.reader.read(base + ".txt", base + ".png")
+            lv.name = parts[1]
+            self.level, self.source = lv, base + ".txt"
+            self.snap, self.delta_pos, self.live, changed = parts[0], 0, True, True
+        if not self.live:
+            return changed
+        try:
+            with open(os.path.join(LIVE, f"delta_{self.snap}.txt"), "rb") as f:
+                f.seek(self.delta_pos)
+                data = f.read()
+        except OSError:
+            return changed
+        data = data[:data.rfind(b"\n") + 1]
+        if data:
+            self.delta_pos += len(data)
+            lv = copy.copy(self.level)
+            for name in ("geo", "objects", "material", "head"):
+                setattr(lv, name, getattr(lv, name).copy())
+            w, h = lv.size
+            for line in data.decode("utf-8", "replace").splitlines():
+                p = line.split("\t")
+                if len(p) != 11 or p[-1] != "END":
+                    continue
+                x, y, l = int(p[0]), int(p[1]), int(p[2]) - 1
+                if x < w and y < h:
+                    objects = [int(o) for o in p[4].split(",") if o]
+                    lv.set_cell(x, y, l, int(p[3]), objects, p[5], p[6], int(float(p[7])) >= 0)
+            self.level, self.source, changed = lv, None, True
+        return changed
+
+    def _read_file(self):
+        """Without the live link: show the given (or most recent) level, refreshed whenever it is saved."""
+        path, now = self.fixed_path, time.time()
+        if not path:
+            recent = rained_preferences(self.settings["rained_dir"]).get("recentFiles") or []
+            for path in reversed(recent):
+                if os.path.isfile(path):
+                    break
+                if path == self.file_path:
+                    # Rained renames the old file before it writes the new one, so it is probably being saved
+                    self.file_gone = self.file_gone or now
+                    if now - self.file_gone < SAVE_TIMEOUT:
+                        return False
+            else:
+                return False
+        if path == self.file_path:
+            self.file_gone = None
+        png = os.path.splitext(path)[0] + ".png"
+        stamp = [path]
+        for f in (path, png):
+            try:
+                s = os.stat(f)
+                stamp += [s.st_mtime_ns, s.st_size]
+            except FileNotFoundError:
+                if f == path:
+                    return False
+                stamp += [0, 0]
+        if stamp == self.file_time:
+            return False
+        if stamp != self.file_seen[0]:
+            self.file_seen = (stamp, now)
+        # wait while it is being written; the light image also goes missing for a moment during a save
+        waited = now - self.file_seen[1]
+        if self.file_path is not None and waited < SAVE_SETTLE:
+            return False
+        had_light = self.file_time and path == self.file_path and self.file_time[3]
+        if (had_light or stamp[3]) and waited < SAVE_TIMEOUT and not png_complete(png):
+            return False
+        self.file_path, self.file_time, self.file_gone = path, stamp, None
+        try:
+            lv = self.reader.read(path, png)
+        except OSError:
+            self.file_time, self.file_seen = None, (None, 0)        # still locked: try again shortly
+            raise
+        lv.name = os.path.splitext(os.path.basename(path))[0]
+        self.level, self.source = lv, path
+        return True
+
+    def _status(self, seconds=None):
+        self.seconds = seconds = self.seconds if seconds is None else seconds
+        if self.level is None:
+            return
+        link = "live, but Rained has an old script - click Tools > Reload Scripts there" if self.live and self.link_old else \
+            "live" if self.live else "file" if self.fixed_path else \
+            "live link stopped, showing the saved file - click Tools > Reload Scripts in Rained" if self.link_stopped else \
+            "saved file - to go live, click Tools > Reload Scripts in Rained"
+        text = f"{self.level.name}  |  {link}  |  {seconds * 1000:.0f} ms"
+        if self.renderer.missing:
+            names = sorted(self.renderer.missing)
+            text += "  |  not in the estimate: " + ", ".join(names[:4]) + ("..." if len(names) > 4 else "")
+        self.out.put(("status", text))
+
+    # ---- real render -----------------------------------------------------------------------------------------------
+
+    def _maybe_real(self, camera):
+        want = (self.version, camera)
+        if not self.real_on or self.sending or self.source is None or time.time() - self.last_change < self.settings["real_render_delay"]:
+            return
+        if self.real_thread and self.real_thread.is_alive():
+            return
+        if self.real_done and self.real_done[0] == want:
+            return
+        try:
+            folder = os.path.join(LIVE, "real")
+            os.makedirs(folder, exist_ok=True)
+            target = os.path.join(folder, RENDER_NAME + ".txt")
+            with open(self.source, encoding="utf-8", newline="") as f:
+                text = f.read()
+            newline = "\r\n" if "\r\n" in text else ("\r" if "\r" in text else "\n")
+            lines = text.split(newline)
+            # only the camera being looked at, so rooms with many cameras don't take many times longer
+            x, y = self.level.cameras[camera]
+            quads = ", ".join(f"[{q[0]}, {q[1]}]" for q in self.level.camera_quads[camera])
+            lines[6] = (f"[#cameras: [point({x:g}, {y:g})], #selectedCamera: 0, #quads: [[{quads}]], "
+                        "#Keys: [#n: 0, #d: 0, #e: 0, #p: 0], #lastKeys: [#n: 0, #d: 0, #e: 0, #p: 0]]")
+            with open(target, "w", encoding="utf-8", newline="") as f:
+                f.write(newline.join(lines))
+            light = self.level.light_image
+            Image.fromarray(light * 255).convert("RGBA").save(target[:-4] + ".png")
+        except OSError:
+            return
+        self.real_done = (want, None)
+        self.real_thread = threading.Thread(target=self._real, args=(want, target), daemon=True)
+        self.real_thread.start()
+
+    def _real(self, want, target):
+        rained = self.settings["rained_dir"]
+        levels = os.path.join(self.data_dir, "Levels")
+        try:
+            self.real_proc = subprocess.Popen(
+                [os.path.join(rained, "Rained.Console.exe"), "--no-autoloads", "--render", target], cwd=rained,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
+            self.real_proc.wait()
+            with Image.open(os.path.join(levels, RENDER_NAME + "_1.png")) as im:
+                raw = np.array(im.convert("RGB"))
+            self.real_done = (want, raw)
+            self._emit_real(want[1])
+        except OSError:
+            pass
+        finally:
+            self._clean_levels()
+
+    def _clean_levels(self):
+        for name in (RENDER_NAME + ".txt", RENDER_NAME + "_1.png"):
+            try:
+                os.remove(os.path.join(self.data_dir, "Levels", name))
+            except OSError:
+                pass
+
+    def _stop_real(self):
+        """The level changed, so a running render is already out of date."""
+        p = self.real_proc
+        if p and p.poll() is None:
+            subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+
+    def _emit_real(self, camera):
+        done = self.real_done
+        if not done or done[1] is None or done[0] != (self.version, camera):
+            return
+        raw = done[1]
+        codes = raw[..., 0].astype(np.uint32) | raw[..., 1].astype(np.uint32) << 8 | raw[..., 2].astype(np.uint32) << 16
+        out, pipe_colours = self._shade(codes, 0, 0, self.look, camera, raw[0, :256] / 255.0)
+        corner = self.level.cameras[camera]
+        if self.pipes:
+            # Rained marks the pixels the game lights up
+            out[(raw[..., 1] >= 8) & (raw[..., 1] <= 10) & (raw[..., 2] == 0)] = pipe_colours[0]
+            self._paint(out, int(corner[0]), int(corner[1]), self.renderer.pipe_symbols(camera), pipe_colours[1])
+        self.out.put(("real", {"pixels": out, "camera": corner,
+                                "version": self.version}))
+
+
+class Canvas(QWidget):
+    """Shows the picture. Drag to move, scroll to zoom."""
+    FOLLOW, CAMERA, FREE = range(3)
+
+    def __init__(self, rained_dir, on_moved, on_free):
+        super().__init__()
+        self.setMinimumSize(320, 180)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        self.on_moved, self.on_free = on_moved, on_free
+        self.editor_size = editor_canvas_size(rained_dir)
+        self.mode = self.FOLLOW
+        self.info = self.real = self.editor = self.free = self.drag = None
+        self.badges = []        # (room pixel x, y, text, has a link) for each numbered exit
+
+    def set_mode(self, mode):
+        if mode == self.FREE and self.mode != self.FREE:
+            self.free = self.placement()
+        self.mode = mode
+        self._moved()
+
+    def region(self):
+        """x, y, width, height of the part of the room to show, in room pixels."""
+        if self.mode == self.FREE and self.free:
+            x, y, s = self.free
+            return x, y, self.width() / s, self.height() / s
+        if self.mode == self.FOLLOW and self.editor:
+            x, y, zoom = self.editor
+            return x, y, self.editor_size[0] / zoom, self.editor_size[1] / zoom
+        x, y = self.info["camera"] if self.info else (0, 0)
+        return x, y, CAMERA_W, CAMERA_H
+
+    def placement(self):
+        """Room pixel in the window's top left corner, and the scale."""
+        x, y, w, h = self.region()
+        s = min(self.width() / w, self.height() / h)
+        return x - (self.width() / s - w) / 2, y - (self.height() / s - h) / 2, s
+
+    def paintEvent(self, _):
+        painter = QPainter(self)
+        if not self.info:
+            painter.fillRect(self.rect(), Qt.GlobalColor.black)
+            return
+        import kernels
+        # draw in real screen pixels, so it stays sharp when Windows scales the display
+        ratio = self.devicePixelRatioF()
+        w, h = max(1, round(self.width() * ratio)), max(1, round(self.height() * ratio))
+        x, y, s = self.placement()
+        clip = np.array([-1e9, -1e9, 1e9, 1e9])
+        if self.mode == self.CAMERA:
+            a = self.region()
+            clip = np.array([a[0], a[1], a[0] + a[2], a[1] + a[3]], float)
+        real, lv = self.real, self.info["level"]
+        use_real = bool(real and real["version"] == self.info["version"] and real["camera"] == self.info["camera"])
+        shown = real if use_real else {"pixels": self.info["pixels"][:1], "camera": (0, 0)}
+        lw, lh = lv.size
+        water = (lh - lv.water - lv.border[3]) * 20 - 10 if lv.water >= 0 else 1 << 30
+        out = np.empty((h, w, 3), np.uint8)
+        kernels.show(out, self.info["pixels"], self.info["left"], self.info["top"], shown["pixels"],
+                     int(shown["camera"][0]), int(shown["camera"][1]), use_real, float(x), float(y), float(s * ratio),
+                     clip, int(water), lw * 20)
+        image = QImage(out.data, w, h, w * 3, QImage.Format.Format_RGB888)
+        image.setDevicePixelRatio(ratio)
+        painter.drawImage(0, 0, image)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        font = painter.font()
+        font.setBold(True)
+        painter.setFont(font)
+        for bx, by, text, linked in self.badges:
+            spot = QRectF(0, 0, 22, 22)
+            spot.moveCenter(QPointF((bx - x) * s, (by - y) * s))
+            painter.setPen(QColor(0, 0, 0))
+            painter.setBrush(QColor(255, 210, 60) if linked else QColor(190, 190, 190))
+            painter.drawEllipse(spot)
+            painter.drawText(spot, Qt.AlignmentFlag.AlignCenter, text)
+
+    def _go_free(self):
+        if self.mode != self.FREE:
+            self.set_mode(self.FREE)
+            self.on_free()
+
+    def mousePressEvent(self, e):
+        self.drag = e.position()
+
+    def mouseReleaseEvent(self, _):
+        self.drag = None
+
+    def mouseMoveEvent(self, e):
+        if self.drag is None:
+            return
+        self._go_free()
+        d, self.drag = e.position() - self.drag, e.position()
+        x, y, s = self.free
+        self.free = (x - d.x() / s, y - d.y() / s, s)
+        self._moved()
+
+    def wheelEvent(self, e):
+        self._go_free()
+        x, y, s = self.free
+        new = min(8.0, max(0.1, s * 1.2 ** (e.angleDelta().y() / 120)))
+        m = e.position()
+        self.free = (x + m.x() / s - m.x() / new, y + m.y() / s - m.y() / new, new)
+        self._moved()
+
+    def _moved(self):
+        x, y, w, h = self.region()
+        self.on_moved((x + w / 2, y + h / 2))
+        self.update()
+
+
+class NumberBox(QSpinBox):
+    """Ignores the scroll wheel until it is clicked, so scrolling past can't change the number."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, e):
+        if self.hasFocus():
+            super().wheelEvent(e)
+        else:
+            e.ignore()
+
+
+class Window(QMainWindow):
+    def __init__(self, settings, level_path=None):
+        super().__init__()
+        self.settings = settings
+        self.setWindowTitle("Rained visualiser")
+        self.resize(1120, 700)
+        self.worker = Worker(settings, level_path)
+        self.mode = QComboBox()
+        self.mode.addItems(["Follow Rained's view", "Game camera", "Free (drag and scroll)"])
+        self.palette_box = NumberBox()
+        self.palette_box.setRange(0, 999999)
+        self.palette_box.setPrefix("Palette ")
+        self.palette_box.setValue(settings["palette"])
+        self.real_box = QCheckBox("Real render when idle")
+        self.real_box.setChecked(settings["real_render"])
+        self.panel_button = QPushButton("Room settings")
+        self.panel_button.setCheckable(True)
+        self.save_button = QPushButton("Save to room")
+        self.links_button = QPushButton("Room links")
+        self.links_button.setCheckable(True)
+        self.send_button = QPushButton("Send to mod")
+        self.send_button.setToolTip("Render the room as it is in the editor now, and put it in your mod")
+        self.sender, self.send_wait, self.send_start = None, 0, 0
+        self.links = {}                             # (mod, region) -> its links, with unsaved changes
+        self.links_version = None
+        self.room, self.rooms = None, {}            # settings of the room being shown, and of every room seen so far
+        self.room_checked = 0
+        self.worker_status, self.note = "", 0       # note: until when to keep a message in the status bar
+        if not os.path.isdir(roomsettings.mods_folder(settings["game_dir"] or ".")):
+            settings["game_dir"] = roomsettings.find_game() or ""
+        self.pipe_box = QCheckBox("Pipe lines")
+        self.pipe_box.setChecked(settings["pipes"])
+        self.top_box = QCheckBox("Stay on top")
+        self.top_box.setChecked(settings["on_top"])
+        self.status = QLabel()
+        self.status.setMinimumWidth(50)
+        self.canvas = Canvas(settings["rained_dir"], lambda c: setattr(self.worker, "centre", c),
+                             lambda: self.mode.setCurrentIndex(Canvas.FREE))
+
+        rows = []
+        for widgets in ((self.mode, self.palette_box, self.panel_button, self.save_button),
+                        (self.links_button, self.send_button, self.pipe_box, self.real_box, self.top_box)):
+            row = QHBoxLayout()
+            row.setContentsMargins(8, 4, 8, 0)
+            row.setSpacing(12)
+            for w in widgets:
+                row.addWidget(w)
+            row.addStretch(1)
+            rows.append(row)
+        self.status.setContentsMargins(10, 3, 8, 5)
+        box = QVBoxLayout()
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(0)
+        box.addWidget(self.canvas, 1)
+        for row in rows:
+            box.addLayout(row)
+        box.addWidget(self.status)
+        body = QWidget()
+        body.setLayout(box)
+        self.setCentralWidget(body)
+        self.panel = SettingsPanel(self)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.panel)
+        self.panel.setVisible(settings["panel"])
+        self.panel_button.setChecked(settings["panel"])
+        self.links_panel = LinksPanel(self)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.links_panel)
+        show_links = settings["links_panel"] and not settings["panel"]
+        self.links_panel.setVisible(show_links)
+        self.links_button.setChecked(show_links)
+        self.map_maker = MapMaker(self)
+        self.map_was, self.map_first = None, ""
+
+        view = settings["view"] if settings["view"] in (Canvas.FOLLOW, Canvas.CAMERA) else Canvas.FOLLOW
+        self.mode.setCurrentIndex(view)
+        self.canvas.mode = view
+        self.mode.currentIndexChanged.connect(self.canvas.set_mode)
+        self.palette_box.valueChanged.connect(self._palette)
+        self.real_box.toggled.connect(self._real)
+        self.panel_button.toggled.connect(lambda on: self._open_panel(self.panel, on))
+        self.links_button.toggled.connect(lambda on: self._open_panel(self.links_panel, on))
+        self.panel.visibilityChanged.connect(self._panel_shown)
+        self.links_panel.visibilityChanged.connect(self._panel_shown)
+        self.links_panel.changed.connect(self._links_changed)
+        self.links_panel.save.connect(self._save_links)
+        self.links_panel.update_map.connect(self._update_map)
+        self.map_maker.done.connect(self._map_done)
+        self.panel.changed.connect(self._room_changed)
+        self.panel.save.connect(self._save_room)
+        self.save_button.clicked.connect(self._save_room)
+        self.send_button.clicked.connect(self._send)
+        self.pipe_box.toggled.connect(self._pipes)
+        self.top_box.toggled.connect(self._on_top)
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, settings["on_top"])
+
+        self.undo_keys, self.undo_checked = None if level_path else UndoKeys(settings["rained_dir"]), 0
+        self.undo_ask = False
+        self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.timer.timeout.connect(self._tick)
+        self.timer.start(8)
+        self.worker.start()
+
+    def _tick(self):
+        """Pick up whatever the worker has produced."""
+        self._check_undo()
+        self._send_tick()
+        if time.time() - self.room_checked > 2:
+            self.room_checked = time.time()
+            if self.room and self.room.refresh():
+                self._room_changed()
+            if self.links_button.isChecked():
+                self._show_links()          # the mod's files may have changed
+        if self.note and time.time() > self.note:
+            self.note = 0
+            self.status.setText(self.worker_status)
+            self.status.setToolTip(self.worker_status)
+        while True:
+            try:
+                kind, value = self.worker.out.get_nowait()
+            except queue.Empty:
+                return
+            if kind == "status":
+                self.worker_status = value
+                if not self.note:
+                    self.status.setText(value)
+                    self.status.setToolTip(value)
+            elif kind == "picture":
+                self.canvas.info = value
+                self.canvas.update()
+                if not self.room or value["level"].name != self.room.room:
+                    self._new_room(value["level"].name)
+                if (value["index"], len(value["level"].cameras)) != (self.panel.camera, self.panel.cameras):
+                    self.panel.show_room(self.room, value["index"], len(value["level"].cameras))
+                if self.links_button.isChecked() and (value["level"].name, value["version"]) != self.links_version:
+                    self._show_links()
+            elif kind == "sent":
+                self._sent(*value)
+            elif kind == "real":
+                self.canvas.real = value
+                self.canvas.update()
+            elif kind == "view":
+                self.canvas.editor = value
+                if self.canvas.mode == Canvas.FOLLOW:
+                    self.canvas._moved()
+
+    def _check_undo(self):
+        """After an undo or redo in Rained, ask the script there for a fresh copy of the level."""
+        now = time.time()
+        if not self.undo_keys or now - self.undo_checked < 0.015:
+            return
+        self.undo_checked = now
+        self.undo_ask = self.undo_keys.check(now) or self.undo_ask
+        if self.undo_ask:
+            try:
+                with open(os.path.join(LIVE, "refresh.txt"), "w") as f:
+                    f.write(f"{now:.3f} END")
+                self.undo_ask = False
+            except OSError:
+                pass        # the script is reading it right now, so try again next time
+
+    def _palette(self, value):
+        if self.room:
+            self.room.set("Palette", value)
+            self._room_changed()
+        else:
+            self.settings["palette"] = value
+            self.worker.look = Look(palette=value)
+
+    def _panel_shown(self, _):
+        # also called when the window is minimised, so ask whether the panel itself was closed
+        self.panel_button.setChecked(not self.panel.isHidden())
+        self.links_button.setChecked(not self.links_panel.isHidden())
+
+    def _open_panel(self, panel, on):
+        """Open or close a panel. Only one is open at a time."""
+        if on:
+            (self.links_panel if panel is self.panel else self.panel).hide()
+        panel.setVisible(on)
+        if panel is self.links_panel:
+            if on:
+                self._show_links()
+            else:
+                self._links_changed()
+
+    # ---- links between rooms ---------------------------------------------------------------------------------------
+
+    def _say(self, text, tip=""):
+        """Show a message in the status bar for a few seconds."""
+        self.note = time.time() + 8
+        self.status.setText(text)
+        self.status.setToolTip(tip or text)
+
+    def _show_links(self):
+        """Bring the links panel in line with the room as it is now."""
+        info = self.canvas.info
+        if not info or not self.room:
+            return
+        level, room = info["level"], self.room
+        self.links_version = level.name, info["version"]
+        exits = roomlinks.level_exits(level, self.worker.renderer.follow)
+        links = None
+        folder = os.path.basename(os.path.dirname(room.path)).lower() if room.path else ""
+        if folder.endswith("-rooms"):
+            key = roomsettings.mod_name(room.game_dir, room.path), folder[:-len("-rooms")]
+            if key not in self.links:
+                self.links[key] = roomlinks.RoomLinks(room.game_dir, *key)
+            links = self.links[key]
+            links.refresh()
+            links.fit(level.name, exits)
+        self.links_panel.show_room(links, level.name, exits)
+        self._links_changed()
+
+    def _links_changed(self):
+        """Put the exit numbers on the picture while the panel is open."""
+        p, badges = self.links_panel, []
+        if self.links_button.isChecked() and self.canvas.info:
+            left, top = self.canvas.info["level"].border[:2]
+            for i, e in enumerate(p.exits):
+                x, y = e.spot
+                badges.append(((x + left) * 20 + 10, (y + top) * 20 + 10, str(i + 1),
+                               bool(p.links and p.links.target(p.room, i))))
+        if badges != self.canvas.badges:
+            self.canvas.badges = badges
+            self.canvas.update()
+
+    def _save_links(self, links=None):
+        """Write the links to the mod's world file, then update the in-game map. Returns True if that worked."""
+        links, title, b = links or self.links_panel.links, "Save room links", QMessageBox.StandardButton
+        if links.changed_outside() and QMessageBox.question(
+                self, title, f"Something else has changed {links.path} since you started.\n\nSave your links into it "
+                             "anyway?", b.Yes | b.No, b.No) != b.Yes:
+            return False
+        problems = links.problems(self.links_panel.room if links is self.links_panel.links else None)
+        if problems and QMessageBox.question(
+                self, title, "Save these links? Until this is sorted out, the game may not load these rooms:\n\n"
+                             + "\n".join("- " + p for p in problems), b.Yes | b.No, b.Yes) != b.Yes:
+            return False
+        try:
+            names = links.save()
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, title, f"Couldn't save the links:\n\n{e}")
+            return False
+        self._show_links()
+        self._say("Saved the links of " + ", ".join(names) + ". Turn the mod off and on in Remix to use them.", links.path)
+        if links.map_script():
+            if problems:
+                self._say("Saved the links, but not the in-game map: sort out the warnings first, then click Update "
+                          "in-game map.")
+            else:
+                self._update_map(links)
+        return True
+
+    @staticmethod
+    def _map_files(links):
+        found = {}
+        for f in glob.glob(os.path.join(glob.escape(os.path.dirname(links.map_path)), "*")):
+            if os.path.basename(f).startswith(("map_", "new_rooms_")):
+                with open(f, "rb") as file:
+                    found[f] = file.read()
+        return found
+
+    def _update_map(self, links=None, first=""):
+        """first: what to say before the result"""
+        links = links or self.links_panel.links
+        script = links.map_script() if links else None
+        if script:
+            self.map_was, self.map_first = (links, self._map_files(links)), first
+            self._say(first + "Updating the in-game map...")
+            self.map_maker.run([sys.executable, "--run-script", script] if FROZEN else
+                               [sys.executable, "-X", "utf8", script], links.mod)
+
+    def _map_done(self, worked, text):
+        links, files = self.map_was
+        if worked and self.map_first and self._map_files(links) == files:
+            self._say(self.map_first + "Load the room again in the game to see it.", text)
+        elif worked:
+            self._say(self.map_first + "Updated the in-game map. Turn the mod off and on in Remix to use it.", text)
+        else:
+            QMessageBox.warning(self, "In-game map", "Everything else is saved, but make_map.py couldn't update the "
+                                                     f"in-game map:\n\n{text}")
+        if self.links_button.isChecked():
+            self._show_links()
+
+    def _new_room(self, name):
+        """Start from the settings the room has in the game. Unsaved changes to other rooms are remembered."""
+        if name not in self.rooms:
+            self.rooms[name] = roomsettings.RoomSettings(self.settings["game_dir"], name, self.settings["palette"])
+        self.room = self.rooms[name]
+        self.room.refresh()
+        self._room_changed()
+
+    def _room_changed(self):
+        """Show the room's settings everywhere."""
+        room = self.room
+        self.palette_box.blockSignals(True)
+        self.palette_box.setValue(room.get("Palette"))
+        self.palette_box.blockSignals(False)
+        self.settings["palette"] = room.get("Palette")
+        self.worker.look = Look(room)
+        n = len(room.edits)
+        for button in (self.save_button, self.panel.save_button):
+            button.setEnabled(n > 0)
+            button.setText(f"Save to room ({n})" if n else "Save to room")
+            button.setToolTip("Unsaved: " + ", ".join(room.edits) if n else "No unsaved changes")
+        self.panel.show_room(room, self.panel.camera, self.panel.cameras)
+
+    def _save_room(self):
+        """Write the changes to the room's settings file in the mod. Returns True if that worked."""
+        room, title = self.room, "Save room settings"
+        if not self.settings["game_dir"]:
+            folder = QFileDialog.getExistingDirectory(self, "Choose the Rain World folder")
+            if not folder:
+                return False
+            if not os.path.isdir(roomsettings.mods_folder(folder)):
+                QMessageBox.warning(self, title, "That isn't the Rain World folder: it has no mods folder inside.")
+                return False
+            self.settings["game_dir"] = os.path.normpath(folder)
+            for r in self.rooms.values():
+                r.game_dir = self.settings["game_dir"]
+        room.reload()
+        if not room.files:
+            QMessageBox.information(self, title, f"No mod has a room called {room.room} yet.\n\nRender the room and copy "
+                                                 "it into your mod first, then save its settings.")
+            return False
+        if len(room.files) > 1 and not room.chosen:
+            names = [f"{roomsettings.mod_name(room.game_dir, f)}:  {f}" for f in room.files]
+            choice, ok = QInputDialog.getItem(self, title, f"More than one mod has {room.room}. Save to:", names, 0, False)
+            if not ok:
+                return False
+            room.path, room.chosen = room.files[names.index(choice)], True
+        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+        palette = room.edits.get("Palette")
+        if palette is not None and not palette_path(self.settings["rained_dir"], room.game_dir, palette) \
+                and QMessageBox.question(self, title, f"There is no palette {palette}, so the preview is showing palette 0 "
+                                                      f"instead.\n\nSave {palette} anyway?", yes | no, no) != yes:
+            return False
+        if not os.path.exists(room.path) and QMessageBox.question(
+                self, title, f"{room.room} has no settings file yet. Create this one?\n\n{room.path}", yes | no, yes) != yes:
+            return False
+        names, was = list(room.edits), room.saved("Palette")
+        try:
+            room.save()
+        except OSError as e:
+            QMessageBox.warning(self, title, f"Couldn't save the settings:\n\n{e}")
+            return False
+        text = f"Saved to {room.room}: " + ", ".join(
+            f"palette {palette}" + (f" (was {was})" if was is not None else "") if n == "Palette" and palette is not None
+            else n for n in names)
+        others = roomsettings.slugcat_versions(room.path)
+        if others:
+            text += ". Some slugcats use their own file instead: " + ", ".join(os.path.basename(f) for f in others)
+        self.note = time.time() + 8
+        self.status.setText(text)
+        self.status.setToolTip(room.path)
+        self._room_changed()
+        return True
+
+    # ---- sending the room to the mod ---------------------------------------------------------------------------------
+
+    def _send_folder(self, name):
+        """Where the room belongs, or None. Asks when it isn't in a mod yet."""
+        room, title, b = self.room, "Send to mod", QMessageBox.StandardButton
+        game = self.settings["game_dir"]
+        if not game:
+            QMessageBox.information(self, title, "Rain World wasn't found. Click Save to room to choose its folder first.")
+            return None
+        room.reload()
+        done = [f for f in room.files if os.path.isfile(f[:-len("_settings.txt")] + ".txt")]
+        if done:
+            if len(done) > 1 and not room.chosen:
+                names = [f"{roomsettings.mod_name(game, f)}:  {os.path.dirname(f)}" for f in done]
+                choice, ok = QInputDialog.getItem(self, title, f"More than one mod has {name}. Send to:", names, 0, False)
+                if not ok:
+                    return None
+                room.path, room.chosen = done[names.index(choice)], True
+            path = room.path if room.path in done else done[0]
+            if roomlinks.file_exits(path[:-len("_settings.txt")] + ".txt") is None:
+                QMessageBox.warning(self, title, f"The {name}.txt in your mod isn't a rendered room. It may be a Rained "
+                                                 "project, so it won't be replaced. Move it somewhere else first:\n\n"
+                                                 f"{os.path.dirname(path)}")
+                return None
+            return os.path.dirname(path)
+        region = roomsender.region_of(name)
+        if not roomsender.region_exists(game, region):
+            QMessageBox.information(self, title, f"A room's name has to start with its region's code, like su_fan1 for "
+                                                 f"Outskirts. There is no region for {name}, so save the level under "
+                                                 "another name in Rained first.")
+            return None
+        mods = roomsender.mods_for(game, region)
+        if not mods:
+            QMessageBox.information(self, title, "You have no mod to put the room in yet.")
+            return None
+        mod = mods[0]
+        if len(mods) > 1:
+            names = [os.path.basename(m) for m in mods]
+            choice, ok = QInputDialog.getItem(self, title, f"{name} is new. Which mod should it go in?", names, 0, False)
+            if not ok:
+                return None
+            mod = mods[names.index(choice)]
+        elif QMessageBox.question(self, title, f"{name} is new. Add it to {os.path.basename(mod)}?", b.Yes | b.No,
+                                  b.Yes) != b.Yes:
+            return None
+        return os.path.join(mod, "world", region + "-rooms")
+
+    def _send(self):
+        if self.sender:
+            self.sender.cancel()
+        elif self.send_wait:
+            self._send_over()
+        elif self.canvas.info and self.room:
+            name = self.canvas.info["level"].name
+            folder = self._send_folder(name)
+            if folder:
+                self.send_wait, self.send_what = time.time(), (name, folder)
+
+    def _send_tick(self):
+        if self.sender:
+            self.send_button.setText(f"Cancel sending ({time.time() - self.send_start:.0f} s)")
+        elif self.send_wait:
+            self._send_begin()
+
+    def _send_begin(self):
+        """Start once the latest edits have arrived as a full copy of the level."""
+        worker, (name, folder) = self.worker, self.send_what
+        level, source = worker.level, worker.source
+        if level.name != name:
+            self._send_over("Not sent: another room was opened.")
+            return
+        problem = "Rained is still busy with the level"
+        if source and time.time() - max(self.send_wait, worker.last_change) > 0.3:
+            target = os.path.join(LIVE, "send", roomsender.NAME)
+            try:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                shutil.copyfile(source, target + ".txt")
+                Image.fromarray(level.light_image * 255).convert("RGBA").save(target + ".png")
+            except OSError as e:
+                problem = e
+            else:
+                worker.sending = True
+                worker._stop_real()
+                self.send_start = time.time()
+                mod = roomsettings.mod_name(self.settings["game_dir"], folder)
+                self.sender = roomsender.Sender(
+                    self.settings["rained_dir"], worker.data_dir, target + ".txt", name, len(level.cameras), folder,
+                    os.path.join(HERE, "previous", mod, name), lambda *result: worker.out.put(("sent", result)))
+                self.sender.start()
+                self._say(f"Rendering {name} for {mod}...")
+                return
+        if time.time() - self.send_wait > 10:
+            self._send_over(f"Not sent: {problem}. Try again.")
+
+    def _send_over(self, text="Cancelled. Nothing in the mod was changed."):
+        self.sender, self.send_wait, self.worker.sending = None, 0, False
+        self.worker.real_done = None
+        self.send_button.setText("Send to mod")
+        self._say(text)
+
+    def _sent(self, problem, exits):
+        """The render is in the mod, or it failed."""
+        if not self.sender:
+            return
+        name, folder = self.sender.room, self.sender.folder
+        if problem:
+            self._send_over()
+            if problem != "Cancelled":
+                self._say("Not sent.")
+                QMessageBox.warning(self, "Send to mod", f"{name} wasn't sent, and your mod is as it was.\n\n{problem}")
+            return
+        first = f"Sent {name} to {roomsettings.mod_name(self.settings['game_dir'], folder)}. "
+        self._send_over(first + "Load the room again in the game to see it.")
+        room = self.rooms.get(name)
+        if room:
+            room.reload()
+        if self.room is not room or not room:
+            return
+        self._room_changed()
+        self._show_links()
+        links = self.links_panel.links
+        if not links:
+            return
+        entry = links.links.get(name.upper(), [])
+        if links.changes() or links.problems(name):
+            self.links_button.setChecked(True)
+            self._say(first + "Its links need another look: check them and click Save links.")
+        elif not any(e != roomlinks.CLOSED for e in entry):
+            if entry:
+                self.links_button.setChecked(True)
+                self._say(first + "It isn't linked to any room yet. Choose where its exits lead, then save.")
+        else:
+            self._update_map(links, first)
+
+    def _pipes(self, on):
+        self.settings["pipes"] = self.worker.pipes = on
+
+    def _real(self, on):
+        self.settings["real_render"] = self.worker.real_on = on
+
+    def _on_top(self, on):
+        self.settings["on_top"] = on
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, on)
+        self.show()
+
+    def closeEvent(self, e):
+        unsaved = [r for r in self.rooms.values() if r.edits and r.files]
+        if unsaved:
+            b = QMessageBox.StandardButton
+            answer = QMessageBox.question(
+                self, "Unsaved room settings", "Save the changed settings before closing?\n\n" + "\n".join(
+                    f"{r.room}: {', '.join(r.edits)}" for r in unsaved), b.Save | b.Discard | b.Cancel, b.Save)
+            if answer == b.Save:
+                for self.room in unsaved:
+                    if not self._save_room():
+                        e.ignore()
+                        return
+            elif answer != b.Discard:
+                e.ignore()
+                return
+        unsaved = [k for k in self.links.values() if k.touched and k.changes()]
+        if unsaved:
+            b = QMessageBox.StandardButton
+            answer = QMessageBox.question(
+                self, "Unsaved room links", "Save the changed links before closing?\n\n" + "\n".join(
+                    ", ".join(k.changes()) for k in unsaved), b.Save | b.Discard | b.Cancel, b.Save)
+            if answer == b.Cancel or answer == b.Save and not all([self._save_links(k) for k in unsaved]):
+                e.ignore()
+                return
+        if self.sender:
+            self.sender.cancel()
+            self.sender.join(5)
+        if self.map_maker.state() != self.map_maker.ProcessState.NotRunning:
+            self.map_maker.waitForFinished(30000)
+        self.settings["panel"] = self.panel_button.isChecked()
+        self.settings["links_panel"] = self.links_button.isChecked()
+        self.timer.stop()
+        self.settings["view"] = self.canvas.mode
+        self.worker.stop.set()
+        self.worker.join(3)
+        try:
+            os.remove(os.path.join(LIVE, "viewer.on"))
+        except OSError:
+            pass
+        with open(SETTINGS, "w", encoding="utf-8") as f:
+            json.dump(self.settings, f, indent=2)
+        super().closeEvent(e)
+
+
+def main():
+    if FROZEN:
+        # Rained must not pick up the .exe's own libraries when it is started from here
+        ctypes.windll.kernel32.SetDllDirectoryW(None)
+    app = QApplication(sys.argv[:1])
+    settings = load_settings()
+    while not os.path.isfile(os.path.join(settings["rained_dir"], "Rained.exe")):
+        QMessageBox.information(None, "Rained visualiser", "Please choose the folder that contains Rained.exe.")
+        folder = QFileDialog.getExistingDirectory(None, "Rained folder")
+        if not folder:
+            return 1
+        settings["rained_dir"] = os.path.normpath(folder)
+    path = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else None
+    if not path and install_script(settings["rained_dir"]):
+        print("Added the live link to Rained. If Rained is open, click Tools > Reload Scripts there.")
+    window = Window(settings, path)
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
