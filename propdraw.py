@@ -5,7 +5,7 @@ import numpy as np
 
 import kernels as K
 
-ERASE = 16          # a job colour that removes what is there
+ERASE = 256         # a job colour that removes what is there
 MOSS_REACH = 8      # tiles that moss can hang below or beside its prop
 AROUND = [((-1, -1), 3), ((0, -1), 3), ((-1, 0), 3), ((-2, -2), 3), ((1, 1), 1), ((0, 1), 1), ((1, 0), 1), ((2, 2), 1), ((0, 0), 2)]
 EDGES = [(-4, 3), (-3, 3), (3, 1), (4, 1), (-2, 2), (-1, 2), (0, 2), (1, 2), (2, 2)]

@@ -192,7 +192,7 @@ class Worker(threading.Thread):
             self.out.put(("status", "Stopped: " + traceback.format_exc().strip().splitlines()[-1]))
 
     def _run(self):
-        self.out.put(("status", "Starting (the very first start takes up to a minute)..."))
+        self.out.put(("status", "Starting (the very first start takes a minute or two)..."))
         import level
         import renderer
         rained = self.settings["rained_dir"]
@@ -271,12 +271,13 @@ class Worker(threading.Thread):
     def _warm_up(self):
         """Load the compiled drawing code now, so the first edit isn't the slow one."""
         import kernels as k
+        import renderer
         i32, area = np.zeros((2, 2), np.uint32), (0, 0, 20, 20)
         px, goo = np.zeros((20, 20, 33), np.uint8), np.zeros((20, 20), np.uint8)
         k.clear(px, *area)
         k.blit(px, np.zeros((1, k.JOB), np.int64), *self.renderer.assets.lookup(), *area) \
             if self.renderer.assets.image("pxl") >= 0 else None
-        k.merge_front(px, *area)
+        k.merge_front(px, 0, *area)
         one, solid = np.ones((1, 1), np.float32), np.zeros((1, 1, 3), np.float32)
         k.slime(px, one, solid, 0.5, 1.0, 0, 30, 0, 0, 0, 1, 1, *area)
         k.dark_slime(px, one, solid, 0, 30, 0, 0, 0, 1, 1, *area)
@@ -290,10 +291,11 @@ class Worker(threading.Thread):
         sheet, rgb = k.place(quad, 0.0, 0.0, 2.0, 2.0, 2, 2), np.zeros((4, 3), np.uint8)
         k.soft(px, *sheet, rgb, 0, 1, np.zeros(7), np.zeros(3, np.int64), k.NO_TONES, rgb[0, :1], 0, *area)
         k.carve(px, *sheet, rgb, 0, 1, *area)
-        k.compose(px, k.NO_TONES, i32.copy(), 0, 0, 0.0, 0.0, np.zeros((4, 2)), np.zeros((30, 2, 16), np.uint32), np.uint32(0))
+        k.compose(px, k.NO_TONES, k.NO_TONES, i32.copy(), 0, 0, 0.0, 0.0, np.zeros((4, 2)), np.zeros((30, 2, 16), np.uint32), np.uint32(0))
         k.shade(i32, i32.copy(), 0.0, 0.0, np.zeros((8, 32, 3)), np.zeros((256, 3)), np.zeros((64, 64)),
                 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0)
         k.show(np.empty((2, 2, 3), np.uint8), i32, 0, 0, i32, 0, 0, False, 0.0, 0.0, 1.0, np.zeros(4), 0, 0, True)
+        renderer.warm_up(self.renderer.assets)
 
     def _image(self, path):
         if path not in self.pictures:

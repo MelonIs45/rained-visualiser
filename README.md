@@ -9,7 +9,7 @@ A window that shows roughly what the Rain World room you're editing in [Rained](
 You need Windows and Rained. It was made with Rained 2.5.1. Rain World itself is only needed for the room settings, the links and sending rooms to a mod.
 
 1. Download the zip from [Releases](https://github.com/MelonIs45/rained-visualiser/releases/latest), unzip it anywhere you can write to, and run `Rained visualiser.exe`. Windows may warn you that it doesn't know the program, because it isn't signed. You can also [run it from source](#running-from-source).
-2. The first time only: choose the folder that contains `Rained.exe`. The first picture can take a minute, while the drawing code is prepared. After that it starts quickly.
+2. The first time only: choose the folder that contains `Rained.exe`. The first picture can take a minute or two, while the drawing code is prepared. After that it starts quickly.
 3. The first time only: in Rained, click **Tools > Reload Scripts**, so it loads the live link. Do the same if the bottom bar says Rained has an old script.
 
 Keep both open. The bottom bar says `live` when unsaved edits are coming through. Without the live link it shows the last level you opened, and refreshes when you save.
@@ -32,9 +32,14 @@ To look at one file without the live link, drop a level's `.txt` onto the progra
 The bottom bar lists anything in the room that isn't drawn accurately. Until the real render arrives:
 
 - **Effects:** only Slime, DarkSlime and BlackGoo are drawn. Plants, rust, erosion and so on are missing.
-- **Materials:** pipes, trash, dirt and random machines are drawn as plain Standard blocks.
-- **Props:** all kinds are drawn, including ropes, decals and holes, and the random ones end up in the same places as in the real render. A picture with very many colours gets slightly rounded ones.
-- Random details of effects and tiles (slime drips, tile variations) land in different places from the real render.
+- **Slime:** the drips land in different places from the real render.
+- **Larger Sign tiles:** the small specks in their glow are missing.
+- **Moss Hang and Fez Tree props:** the shape is right, but single strands and leaves differ.
+- **Your own materials:** `#texture`, `#block`, `#slope` and `#floor` are drawn; `#trash`, `#pipelike`, `#densePipelike`, `#autofit` and `#pattern` aren't.
+- **Pictures with very many colours** get slightly rounded ones.
+- **Pieces that overlap**, such as dirt or trash, can be stacked in a different order after you edit the room. Reopening the room puts them in the render's order.
+
+Everything else is drawn the way the renderer does it: all of Rained's materials, tiles and props, with the random parts in the same places as in the real render.
 
 Water is a flat blue tint. With **Is Water In Front** off in Rained, the front faces of layer 1 stay dry, as in the game.
 
@@ -43,7 +48,7 @@ Water is a flat blue tint. With **Is Water In Front** off in Rained, the front f
 ![The Room settings panel open beside a room, with two unsaved changes in bold](images/room-settings.png)
 
 - **In the picture:** palette, fade palette, clouds, darkness, brightness, contrast, desaturation and hue. Clouds are one frozen moment; in the game they move.
-- **Only once the real render has arrived:** grime and the effect colours.
+- **Only once the real render has arrived:** grime, and the effect colours on plants and other effects. Tiles and materials show theirs right away.
 - **Not shown:** rain, water, sound, random items and smooth terrain. You can still change and save them.
 - Effects, placed objects, sounds and triggers are for the game's dev tools. Some effects change how the room looks, and the preview doesn't show those.
 

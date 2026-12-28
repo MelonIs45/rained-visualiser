@@ -47,7 +47,8 @@ def parse_lingo(text):
 
 
 CELL = re.compile(
-    r'#tp:\s*"(\w+)",\s*#data:\s*(?:"([^"]*)"|\[point\(\s*(-?\d+),\s*(-?\d+)\),\s*(?:"([^"]*)"|(-?\d+))\]|[^\]]*)\]', re.I)
+    r'#tp:\s*"(\w+)",\s*#data:\s*(?:"([^"]*)"|\[point\(\s*(-?\d+),\s*(-?\d+)\),\s*(?:"([^"]*)"|(-?\d+))'
+    r'(?:,\s*(?:point\(\s*(-?\d+),\s*(-?\d+)\)|[^\]]*))?\]|[^\]]*)\]', re.I)
 DEFAULT_MATERIAL = re.compile(r'#defaultMaterial:\s*"([^"]*)"', re.I)
 
 
@@ -121,7 +122,8 @@ class LevelReader:
         default = lv.name_id(lv.default_material)
         mat, head = lv.material.reshape(-1), lv.head.reshape(-1)
         mat[:] = default
-        for i, (tp, name, _, _, tile, _) in enumerate(cells):
+        lv.chains = {}       # where the chain of a chain holder ends
+        for i, (tp, name, _, _, tile, _, a, b) in enumerate(cells):
             if tp == "default":
                 continue
             if tp == "material":
@@ -129,6 +131,8 @@ class LevelReader:
             elif tp == "tileHead":
                 mat[i] = -1
                 head[i] = lv.tile_id(tile)
+                if a:
+                    lv.chains[i // 3 // h, i // 3 % h, i % 3] = int(a) - 1, int(b) - 1
             elif tp == "tileBody":
                 mat[i] = -1
 
@@ -205,6 +209,24 @@ class LevelReader:
         hh, ww = min(shape[0], a.shape[0]), min(shape[1], a.shape[1])
         out[:hh, :ww] = a[:hh, :ww] > 128
         return out
+
+
+def read_tiles(path):
+    """Read a tile list into [category, its tiles], in the order they are in."""
+    out = [("", [])]
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f.read().replace("\r", "\n").split("\n"):
+            line = line.strip()
+            try:
+                if line.startswith("-["):
+                    out.append((parse_lingo(line[1:])[0], []))
+                elif line.startswith("["):
+                    t = parse_lingo(line)
+                    if "nm" in t and "sz" in t:
+                        out[-1][1].append(t)
+            except Exception:
+                pass
+    return out
 
 
 def read_init(path):

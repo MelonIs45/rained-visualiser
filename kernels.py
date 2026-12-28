@@ -63,13 +63,13 @@ def clear(px, x0, y0, x1, y1):
 
 
 @njit(cache=True, nogil=True, parallel=True)
-def merge_front(px, x0, y0, x1, y1):
+def merge_front(px, g, x0, y0, x1, y1):
+    """Put the front pictures of one of the three layers in place."""
     for y in prange(y0, y1):
         for x in range(x0, x1):
-            for g in range(3):
-                c = px[y, x, 30 + g]
-                if c:
-                    px[y, x, g * 10] = c
+            c = px[y, x, 30 + g]
+            if c:
+                px[y, x, g * 10] = c
 
 
 @njit(cache=True, nogil=True)
@@ -105,7 +105,7 @@ QUAD = 17       # job columns: image, left, top, width, height, four corners as 
 
 @njit(cache=True, nogil=True, parallel=True, error_model="numpy")
 def stretch(px, jobs, atlas, off, aw, ah, x0, y0, x1, y1):
-    """Paint pieces of pictures into any four corners. colour: 0 = from the picture, 16 = remove what is there."""
+    """Paint pieces of pictures into any four corners. colour: 0 = from the picture, 256 = remove what is there."""
     bands = 16
     step = (y1 - y0 + bands - 1) // bands
     for band in prange(bands):
@@ -154,7 +154,7 @@ def stretch(px, jobs, atlas, off, aw, ah, x0, y0, x1, y1):
                                 if not full:
                                     c = 1 if side < 3 else 3
                     if colour:
-                        c = colour & 15
+                        c = colour & 255
                     for l in range(la, lb):
                         px[y, x, l] = c
 
@@ -440,10 +440,10 @@ def unlight(px):
 
 
 @njit(cache=True, nogil=True, parallel=True)
-def compose(px, dc, out, left, top, camx, camy, corners, lut, sky):
+def compose(px, dc, fx, out, left, top, camx, camy, corners, lut, sky):
     """Flatten the sublayers with the same perspective the game render has for this camera.
 
-    dc: which painted colour each pixel has, 0 for none, or NO_TONES.
+    dc: which painted colour each pixel has, 0 for none, or NO_TONES. fx: how strong its effect colour is, or NO_TONES.
     """
     H, W = px.shape[0], px.shape[1]
     oh, ow = out.shape
@@ -452,13 +452,15 @@ def compose(px, dc, out, left, top, camx, camy, corners, lut, sky):
         if corners[k, 0] != 0 or corners[k, 1] != 0:
             bent = True
     xs, ys = np.empty((ow, 30), np.int32), np.empty((oh, 30), np.int32)
-    cy = 800.0 / 3
     for l in range(30):
+        # a render stretches the view, with 50 pixels extra all around, between corners that it rounds to whole pixels
         k = 1 + 0.0025 * (l - 5)
+        a, b = np.floor(-750 / k + 700.5), np.floor(750 / k + 700.5)
         for i in range(ow):
-            xs[i, l] = int(np.floor((i + 0.5 + left - camx - 700) * k + 700 + camx))
+            xs[i, l] = int(np.floor((i + 0.5 + left - camx - a) * 1500 / (b - a) - 50 + camx))
+        a, b = np.floor(-316 / k + 266.5), np.floor(584 / k + 266.5)
         for j in range(oh):
-            ys[j, l] = int(np.floor((j + 0.5 + top - camy - cy) * k + cy + camy))
+            ys[j, l] = int(np.floor((j + 0.5 + top - camy - a) * 900 / (b - a) - 50 + camy))
     for j in prange(oh):
         for i in range(ow):
             c = sky
@@ -475,9 +477,14 @@ def compose(px, dc, out, left, top, camx, camy, corners, lut, sky):
                     continue
                 p = px[y, x, l]
                 if p:
-                    c = lut[l, p >> 7, p & 15]
-                    if dc.shape[0] > 1 and dc[y, x, l] and p & 15 < 4:
-                        c |= 8 << 8 | (255 - np.uint32(dc[y, x, l])) << 16      # the way a render stores it
+                    code = p & 15
+                    c = lut[l, p >> 7, code]
+                    # both of these are the way a render stores them
+                    if 4 <= code < 10:
+                        if fx.shape[0] > 1 and fx[y, x, l]:
+                            c |= (1 + (code & 1)) << 8 | np.uint32(min(254, fx[y, x, l])) << 16
+                    elif dc.shape[0] > 1 and dc[y, x, l]:
+                        c |= 8 << 8 | (255 - np.uint32(dc[y, x, l])) << 16
                     break
             out[j, i] = c
 

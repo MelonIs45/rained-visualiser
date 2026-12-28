@@ -6,18 +6,25 @@ import numpy as np
 from PIL import Image
 
 import kernels as K
-from level import parse_lingo, read_init
-from propdraw import BUILT_IN, PropDrawer, reach
+from level import Level, parse_lingo, read_init, read_tiles
+from materials import CERAMIC, ORDER, SPREAD, TILED, MaterialDrawer, paint_order, place, write_signs
+from propdraw import BUILT_IN, EDGES, PropDrawer, Random, box, direction, lerp, reach, towards, turned, whole
 
 CODES = {(255, 255, 255): 0, (255, 0, 0): 1, (0, 255, 0): 2, (0, 0, 255): 3, (255, 0, 255): 4, (0, 255, 255): 5,
          (255, 150, 255): 6, (150, 255, 255): 7, (150, 0, 150): 8, (0, 150, 150): 9,
-         (150, 0, 0): 1, (0, 150, 0): 2, (0, 0, 150): 3}
-SHADE = [0, 0, 1, 2, 1, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0]      # colour code -> palette row
+         (150, 0, 0): 10, (0, 150, 0): 11, (0, 0, 150): 12}
+SHADE = [0, 0, 1, 2, 1, 1, 2, 2, 0, 0, 0, 1, 2, 0, 0, 0]      # colour code -> palette row
 
 TEXTURED = {"concrete": 45, "rainstone": 6, "bricks": 1, "tiny signs": 10, "cliff": 45, "non-slip metal": 5,
             "bulkmetal": 5, "massivebulkmetal": 10, "asphalt": 45}
-STONE = {"Chaotic Stone": ("Small Stone", "Square Stone"), "Tiled Stone": ("Small Stone", "Square Stone"),
-         "Chaotic Stone 2": ("Small Stone", "Square Stone"), "3DBricks": ("3DBrick", None)}
+# how many cells the parts that a tag adds can stick out
+TAG_REACH = {"big wheel": 7, "sawblades": 7, "harvester": 8, "randomcords": 6, "fanblade": 2, "temple floor": 7, "larger sign": 3,
+             "larger sign b": 3, "station larger sign": 3, "station larger sign b": 3, "chain holder": 1, "big sign": 2,
+             "big sign b": 2, "big western sign": 2, "big western sign b": 2, "big western sign tilted": 2,
+             "big western sign tilted b": 2, "lumiaireh": 2, "lumiairev": 2, "station lamp": 2}
+HARVESTER_EYES = {"Harvester A": (37, -85, "HarvesterAEye", 0), "Harvester B": (75, -126, "HarvesterBEye", 10)}
+LAYERS = {"1": (0, 10), "2": (10, 20), "3": (20, 30), "1:st and 2:nd": (0, 20), "2:nd and 3:rd": (10, 30)}
+SLOPE_SIDES = {2: ((-1, 0), (0, 1)), 3: ((0, 1), (1, 0)), 4: ((-1, 0), (0, -1)), 5: ((0, -1), (1, 0))}
 SLIMES = {"Slime": 1, "SlimeX3": 1, "Fat Slime": 1}
 HOLE_SHAPES = ["0101", "1010", "1111", "1100", "0110", "0011", "1001", "1110", "0111", "1011", "1101", "0000"]
 BLANK = -1
@@ -45,7 +52,16 @@ class Assets:
         for f in sorted(os.listdir(cast_dir)):
             if f.endswith(".png"):
                 self.cast.setdefault(f[:-4].split("_", 2)[-1].lower(), os.path.join(cast_dir, f))
-        self.tiles = read_init(os.path.join(data_dir, "Graphics", "Init.txt"))
+        self.categories = read_tiles(os.path.join(data_dir, "Graphics", "Init.txt"))
+        for f in os.listdir(cast_dir):
+            if f.endswith("Needed Init.txt"):       # tiles that come with the renderer
+                self.categories += read_tiles(os.path.join(cast_dir, f))
+        self.by_category, self.tiles = {}, {}
+        for name, tiles in self.categories:
+            self.by_category.setdefault(name, tiles)
+            for t in tiles:
+                self.tiles.setdefault(t["nm"], t)
+        self.choices = {}
         self.props = read_init(os.path.join(data_dir, "Props", "Init.txt"))
         self.materials = read_init(os.path.join(data_dir, "Materials", "Init.txt"))
         self.ids, self.images, self.raws = {}, [], {}
@@ -59,13 +75,18 @@ class Assets:
             pass
         try:
             with open(os.path.join(data_dir, "editorConfig.txt"), encoding="utf-8", errors="replace") as f:
-                self.swaps_first = "backgroundscenes fix : true" in f.read().lower()
+                self.config = f.read().lower()
         except OSError:
-            self.swaps_first = False
+            self.config = ""
+        self.swaps_first = self.option("backgroundscenes fix")
         self.atlas = np.zeros(1 << 22, np.uint8)
         self.used = 0
         self.off, self.w, self.h = [], [], []
-        self.arrays = None
+        self.arrays = self.signs = None
+
+    def option(self, name):
+        """One of the renderer's settings."""
+        return name.lower() + " : true" in self.config
 
     def image(self, name, folder="Graphics"):
         """Atlas id of an image, or BLANK if there is no such file."""
@@ -135,15 +156,61 @@ class Assets:
             self.ids[key] = self._store(codes)
         return self.ids[key]
 
+    def strength(self, name, folder="Graphics"):
+        """Atlas id of how strong an effect colour is, from a picture that is darker where there is more of it."""
+        key = ("strength", folder, name.lower())
+        if key not in self.ids:
+            try:
+                # a render only keeps 32 shades of these
+                shade = (self.raw(name, folder)[..., 0] * (31 / 255) + 0.5).astype(np.uint8)
+                self.ids[key] = self._store((255.5 - shade * (255 / 31)).astype(np.uint8))
+            except OSError:
+                self.ids[key] = BLANK
+        return self.ids[key]
+
+    def trash_props(self, mega):
+        """The props that large trash or mega trash is made of, some of them twice: (name, size, its entry, picture folder)."""
+        key = ("trash", mega)
+        if key in self.choices:
+            return self.choices[key]
+        found = [(p, "Props") for _, props in read_tiles(os.path.join(self.data_dir, "Props", "Init.txt")) for p in props
+                 if str(p.get("tp")).lower() == "standard"]
+        kinds = ["voxelStruct", "voxelStructRockType"]
+        if self.option("voxelStructRandomDisplace for tiles as props"):
+            kinds += ["voxelStructRandomDisplaceVertical", "voxelStructRandomDisplaceHorizontal"]
+        for t in (t for _, tiles in self.categories for t in tiles):
+            if t.get("tp") in kinds and "notProp" not in (t.get("tags") or []):
+                p = self.tile_prop(t)
+                if p["tp"] == "standard":
+                    found.append((p, "Graphics"))
+        out = []
+        for p, folder in found:
+            (w, h), tags = p["sz"], p.get("tags") or []
+            if mega:
+                if 4 <= min(w, h) and max(w, h) <= 20 and not {"colored", "effectColorA", "effectColorB", "notMegaTrashProp"} & set(tags):
+                    out.append((p["nm"], (w, h), p, folder))
+            elif max(w, h) < 5 and "INTERNAL" not in tags and not ("notTrashProp" in tags and self.option("notTrashProp fix")):
+                out += [(p["nm"], (w, h), p, folder)] * (2 if min(w, h) < 3 else 1)
+        self.choices[key] = out
+        return out
+
+    def tile_prop(self, t):
+        """The entry that a tile has in the prop list."""
+        bf, rock, fixed = 2 * t.get("bftiles", 0), t.get("tp") == "voxelStructRockType", self.option("Tiles as props fixes")
+        tags = [tag for tag in t.get("tags") or [] if fixed or tag in ("notTrashProp", "notMegaTrashProp", "INTERNAL")]
+        if rock and not self.option("Rock types in large trash"):
+            tags += ["notTrashProp", "notMegaTrashProp"]
+        return {"nm": t["nm"], "tp": "variedStandard" if fixed and t.get("rnd", 1) > 1 else "standard",
+                "colortreatment": "standard", "sz": (t["sz"][0] + bf, t["sz"][1] + bf),
+                "repeatl": [20] if rock else t.get("repeatl") or [10], "vars": t.get("rnd", 1), "tags": tags}
+
     def _add(self, path, cast):
         a = self._load(path, cast)
-        r, g, b, alpha = (a[..., i].astype(np.int32) for i in range(4))
-        code = np.where((r > 200) & (g > 200) & (b > 200), 0,
-                        np.where((b >= r) & (b >= g) & (b > 60), 3, np.where((g >= r) & (g > 60), 2, 1))).astype(np.uint8)
+        r, g, b = (a[..., i].astype(np.int32) for i in range(3))        # see-through pixels count too
+        code = np.full(r.shape, 2, np.uint8)        # what a render makes of any colour it doesn't know
         packed = (r << 16) | (g << 8) | b
         for (cr, cg, cb), c in CODES.items():
             code[packed == ((cr << 16) | (cg << 8) | cb)] = c
-        code[alpha == 0] = 0
         return self._store(code)
 
     def _store(self, code):
@@ -159,10 +226,33 @@ class Assets:
         self.arrays = None
         return len(self.off) - 1
 
+    def make_signs(self, seed):
+        """Fill the texture of Tiny Signs, which a render writes new signs on every time."""
+        if self.signs != seed:
+            self.signs = seed
+            i = self.image("Tiny SignsTexture")
+            write_signs(self.images[i], self.images[self.image("tinySigns")], seed)
+            self.atlas[self.off[i]:self.off[i] + self.images[i].size] = self.images[i].ravel()
+
     def lookup(self):
         if self.arrays is None:
             self.arrays = (np.array(self.off, np.int64), np.array(self.w, np.int64), np.array(self.h, np.int64))
         return (self.atlas,) + self.arrays
+
+
+def warm_up(assets):
+    """Draw a small room with every kind of random material, so that their code is compiled before it is needed."""
+    lv = Level()
+    names = [*SPREAD, "Tiny Signs", "Random Metal"]
+    shape = (len(names) * 3 + 1, 4, 3)
+    lv.geo, lv.objects, lv.head = np.zeros(shape, np.uint8), np.zeros(shape, np.uint32), np.zeros(shape, np.int32)
+    lv.material = np.zeros(shape, np.int32)
+    for i, name in enumerate(names):
+        lv.geo[i * 3:i * 3 + 2, 1:3, 0], lv.material[i * 3:i * 3 + 2, 1:3, 0] = 1, lv.name_id(name)
+    lv.default_material, lv.seed, lv.cameras, lv.camera_quads = "Concrete", 1, [(0.0, 0.0)], [[(0, 0)] * 4]
+    lv.props, lv.effects, lv.chains = [], [], {}
+    lv.sunlight, lv.light_angle, lv.flatness, lv.light_image = False, 0, 1, np.zeros((320, 320), np.uint8)
+    Renderer(assets).update(lv)
 
 
 def pipe_colours(palette_rgb):
@@ -177,13 +267,74 @@ def code_table():
     for lit in range(2):
         for code in range(16):
             table[:, lit, code] = np.arange(1, 31) + 30 * SHADE[code] + 90 * lit
+    table[:, :, 10:13] += 16 << 8
     return table
+
+
+class Jobs:
+    """Pictures to put into the room, in order. Whole pixels go to K.blit, and anything in between to K.stretch."""
+
+    def __init__(self, renderer, clip):
+        self.r, self.clip = renderer, clip
+        self.blits, self.quads = [], []
+        self.paint, self.glow = [], []      # painted colours, and how strong the effect colours are
+
+    def append(self, job):
+        if self.quads:
+            self.flush()
+        self.blits.append(job)
+
+    def quad(self, image, src, quad, layer, last=None, colour=0):
+        """Put a part of a picture (left, top, width, height), or all of it, into four corners."""
+        if self.blits:
+            self.flush()
+        self.quads.append(self.row(image, src, quad, layer, last, colour))
+
+    def row(self, image, src, quad, layer, last=None, colour=0):
+        src = src or (0, 0, self.r.assets.w[image], self.r.assets.h[image])
+        return (image, *src, *(v for c in quad for v in (c.real, c.imag)), layer, last or layer + 1, colour, 0)
+
+    def flush(self):
+        self.r._run(self.blits, self.clip)
+        if self.quads:
+            K.stretch(self.r.px, np.array(self.quads, np.float64), *self.r.assets.lookup(), *self.clip)
+        self.blits, self.quads = [], []
+
+    def finish(self):
+        self.flush()
+        for rows, name in ((self.paint, "dc"), (self.glow, "fx")):
+            if rows:
+                K.stretch(self.r.need(name), np.array(rows, np.float64), *self.r.assets.lookup(), *self.clip)
+        self.paint, self.glow = [], []
+
+
+class NoJobs:
+    """Stands in for Jobs when a tile only has to use up its random numbers."""
+
+    class Nothing:
+        def append(self, job):
+            pass
+
+    paint = glow = Nothing()
+
+    def append(self, job):
+        pass
+
+    def quad(self, *args, **more):
+        pass
+
+    def row(self, *args, **more):
+        pass
 
 
 class Renderer:
     def __init__(self, assets):
         self.assets = assets
-        self.px = self.goo = self.dc = None        # dc: colours painted on by decals
+        self.px = self.goo = None
+        self.dc = self.fx = None        # colours painted on by decals, and how strong effect colours are
+        self.materials = MaterialDrawer(assets)
+        self.placed = {}        # the tiles that some materials are made of, by layer and material
+        self.cut = None         # which cells have no sides on box tiles
         self.level = None
         self.missing = set()
 
@@ -192,14 +343,20 @@ class Renderer:
     def update(self, lv):
         """Redraw whatever differs from the last level. Returns the redrawn cell area, or None if nothing changed."""
         old, (w, h) = self.level, lv.size
-        area = None
+        area, before, self.cut = None, self.cut, self._cut_sides(lv)
         if old is None or old.size != lv.size or old.seed != lv.seed or old.default_material != lv.default_material:
             self.px = np.zeros((h * 20, w * 20, 33), np.uint8)
             self.goo = np.zeros((h * 20, w * 20), np.uint8)
-            self.dc = None
+            self.dc = self.fx = None
+            self._place(lv)
+            self._put_in_order(lv)
             area = (0, 0, w, h)
         else:
             boxes = self._changes(old, lv)
+            if any((a != b).any() for a, b in zip(before, self.cut)):
+                boxes += self._changed_sides(lv, before)
+            if self._signs_seed(old) != self._signs_seed(lv):
+                boxes.append((0, 0, w, h))
             if boxes:
                 area = (max(0, min(b[0] for b in boxes) - 4), max(0, min(b[1] for b in boxes) - 4),
                         min(w, max(b[2] for b in boxes) + 4), min(h, max(b[3] for b in boxes) + 4))
@@ -218,6 +375,35 @@ class Renderer:
                 K.unlight(self.px)
         return area or ((0, 0, 0, 0) if relight else None)
 
+    @staticmethod
+    def _cut_sides(lv):
+        """Where box tiles have no left and right sides, and where no top and bottom ones. The renderer stops drawing them
+        at the size of the room, but counts from a corner outside the camera's view, so in small rooms some are lost."""
+        w, h = lv.size
+        x, y = np.meshgrid(np.arange(w), np.arange(h), indexing="ij")
+        near, across, down = np.full((w, h), np.inf), np.zeros((w, h), bool), np.zeros((w, h), bool)
+        for cx, cy in lv.cameras:
+            dx, dy = np.abs(x * 20 + 10 - cx - 700), np.abs(y * 20 + 10 - cy - 400)
+            here = (dx < 720) & (dy < 420) & (dx + dy < near)
+            near[here] = (dx + dy)[here]
+            down[here] = (y - (whole(cy / 20 - .49999) - 10) >= h)[here]
+            across[here] = (x - (whole(cx / 20 - .49999) - 15) >= w)[here]
+        return down, across
+
+    def _changed_sides(self, lv, before):
+        """The box tiles that get or lose sides because a camera has moved."""
+        changed = (before[0] != self.cut[0]) | (before[1] != self.cut[1])
+        found = [(x, y, self.assets.tiles.get(lv.tiles[lv.head[x, y, l]])) for x, y, l in np.argwhere(lv.head > 0)]
+        found += [(x, y, t) for _, tiles in self.placed.values() for x, y, t, _ in tiles]
+        boxes = [self._tile_box(t, x, y) for x, y, t in found if t and t.get("tp") == "box"]
+        return [b for b in boxes if changed[max(0, b[0]):b[2], max(0, b[1]):b[3]].any()]
+
+    @staticmethod
+    def _signs_seed(lv):
+        """What the random numbers for Tiny Signs start from: the deepest layer that has any."""
+        found = np.flatnonzero((lv.material == lv.name_ids.get("Tiny Signs", -9)).any(axis=(0, 1)))
+        return lv.seed + 1 + int(found[-1]) if len(found) else None
+
     def _with_whole_props(self, lv, area):
         """Moss hangs over what is there, and holes change what is around them, so these are only redrawn as a whole."""
         whole = [self._prop_box(p) for p in lv.props
@@ -232,8 +418,49 @@ class Renderer:
                 return area
             area = grown
 
+    def _put_in_order(self, lv):
+        """Paint cells in the same order as a render. That stays as it is while the room is edited, so that adding a tile
+        doesn't shuffle all the others."""
+        self.order = np.full(lv.geo.shape, -1, np.int64)
+        kind = np.where((lv.material < 0) & (lv.head == 0), 0, 2)
+        kind[..., 0][lv.geo[..., 0] == 7] = 1
+        for i, (x, y) in enumerate(lv.cameras):
+            paint_order(self.order, kind, lv.seed, whole(x / 20 - .49999) - 15, whole(y / 20 - .49999) - 10, i)
+        for x, y, l in np.argwhere(self.order < 0).tolist():       # what no camera sees, or the rest of a tile
+            self.order[x, y, l] = 1 << 50 | rnd(x, y, l, lv.seed)
+
+    def _place(self, lv):
+        """Work out where the tiles of some materials go. Only as a whole, as they all depend on each other."""
+        old, self.placed = self.placed, {}
+        for name in TILED:
+            i = lv.name_ids.get(name)
+            for l in range(3) if i is not None else ():
+                cells = np.where(lv.material[..., l] == i, lv.geo[..., l], 0)
+                if cells.any():
+                    key = (lv.seed, lv.size, cells.tobytes())
+                    if name == "Temple Stone":
+                        key += (lv.geo[..., l].tobytes(),)
+                    if old.get((l, name), (None,))[0] == key:
+                        self.placed[l, name] = old[l, name]
+                    else:
+                        self.placed[l, name] = key, place(self.assets, lv, l, name, lambda random, x, y, t: self._tile(
+                            NoJobs(), lv, x, y, l, t, random))
+
+    @staticmethod
+    def _kind(lv, l, name):
+        """Where a material is, also counting the cells that have no tile when it is the default one."""
+        i = lv.name_ids.get(name)
+        return (lv.material[..., l] == i) & (lv.geo[..., l] > 0) if i is not None else np.zeros(lv.size, bool)
+
     def _changes(self, old, lv):
         boxes = []
+        before = self.placed
+        self._place(lv)
+        for key in {*before, *self.placed}:
+            a, b = before.get(key, (None, [])), self.placed.get(key, (None, []))
+            if a is not b:
+                a, b = [{(x, y, t["nm"], s): self._tile_box(t, x, y) for x, y, t, s in p[1]} for p in (a, b)]
+                boxes += [box for k, box in a.items() if k not in b] + [box for k, box in b.items() if k not in a]
 
         def cells(mask):
             xs, ys = np.nonzero(mask)
@@ -248,6 +475,18 @@ class Renderer:
             | (named(old, old.material, old.names) != named(lv, lv.material, lv.names))
         heads = named(old, old.head, old.tiles) != named(lv, lv.head, lv.tiles)
         cells((diff | heads).any(axis=2))
+        changed = (diff | heads).any(axis=2)
+        if changed.any():
+            xs, ys = np.flatnonzero(changed.any(axis=1)), np.flatnonzero(changed.any(axis=0))
+            for name, (far, out) in SPREAD.items():
+                near = np.s_[max(0, xs[0] - far):xs[-1] + far + 1, max(0, ys[0] - far):ys[-1] + far + 1]
+                for level in (old, lv):
+                    found = np.zeros(lv.size, bool)
+                    for l in range(3) if name in level.name_ids else ():
+                        found[near] |= self._kind(level, l, name)[near]
+                    if found.any():
+                        x, y = np.nonzero(found)
+                        boxes.append((x.min() - out, y.min() - out, x.max() + 1 + out, y.max() + 1 + out))
         for x, y, l in np.argwhere(heads):
             for level in (old, lv):
                 t = self.assets.tiles.get(level.tiles[level.head[x, y, l]])
@@ -259,6 +498,10 @@ class Renderer:
             for x, y in np.argwhere(lv.geo[..., 0] == 7):
                 if self._trace(old, int(x), int(y)) != self._trace(lv, int(x), int(y)):
                     boxes.append((x - 2, y - 2, x + 3, y + 3))
+
+        if old.chains != lv.chains:
+            for (x, y, _), (a, b) in set(old.chains.items()) ^ set(lv.chains.items()):
+                boxes.append((min(x, a) - 1, min(y, b) - 1, max(x, a) + 2, max(y, b) + 2))
 
         if repr(old.props) != repr(lv.props):
             a, b = [repr(p) for p in old.props], [repr(p) for p in lv.props]
@@ -281,7 +524,9 @@ class Renderer:
     def _tile_box(t, x, y):
         (sw, sh), bf = t["sz"], t.get("bftiles", 0)
         left, top = x - (sw + 1) // 2 + 1 - bf, y - (sh + 1) // 2 + 1 - bf
-        return left, top, left + sw + 2 * bf, top + sh + 2 * bf
+        box = left, top, left + sw + 2 * bf, top + sh + 2 * bf
+        more = max((TAG_REACH.get(tag.lower(), 0) for tag in t.get("tags") or []), default=0)
+        return (min(box[0], x - more), min(box[1], y - more), max(box[2], x + more + 1), max(box[3], y + more + 1)) if more else box
 
     def _prop_box(self, p):
         """The cells a prop can be in."""
@@ -304,12 +549,17 @@ class Renderer:
         w, h = lv.size
         ax0, ay0, ax1, ay1 = area
         clip = (ax0 * 20, ay0 * 20, ax1 * 20, ay1 * 20)
-        self.missing = set()
-        self.default_open = lv.default_material
-        K.clear(self.px, *clip)
-        if self.dc is not None:
-            K.clear(self.dc, *clip)
+        self.missing, self.trash = set(), []
+        signs = self._signs_seed(lv)
+        if signs is not None:
+            self.assets.make_signs(signs)
+        for array in (self.px, self.dc, self.fx):
+            if array is not None:
+                K.clear(array, *clip)
         x0, y0, x1, y1 = max(0, ax0 - 1), max(0, ay0 - 1), min(w, ax1 + 1), min(h, ay1 + 1)
+
+        def near(b):
+            return b[2] >= ax0 and b[0] <= ax1 and b[3] >= ay0 and b[1] <= ay1
 
         heads = []
         for x, y, l in np.argwhere(lv.head > 0):
@@ -317,13 +567,15 @@ class Renderer:
             if t is None:
                 self.missing.add(lv.tiles[lv.head[x, y, l]])
                 continue
-            b = self._tile_box(t, x, y)
-            if b[2] >= ax0 and b[0] <= ax1 and b[3] >= ay0 and b[1] <= ay1:
-                heads.append((rnd(x, y, l, lv.seed), int(x), int(y), int(l), t))
+            b, end = self._tile_box(t, x, y), lv.chains.get((x, y, l))
+            if near(b) or end and near((min(x, end[0]) - 1, min(y, end[1]) - 1, max(x, end[0]) + 2, max(y, end[1]) + 2)):
+                heads.append((self.order[x, y, l], int(x), int(y), int(l), t))
         heads.sort(key=lambda a: a[:4])
 
-        jobs, poles, holes = [], [], []
+        jobs, poles, holes = Jobs(self, clip), [], []
         pxl = self.assets.image("pxl")
+        names = [n for n in (*ORDER, *self.assets.materials) if n in lv.name_ids]
+        names += [n for n in lv.names[1:] if n not in names]
         for l in (2, 1, 0):
             late = []
             for _, x, y, tl, t in heads:
@@ -332,18 +584,32 @@ class Renderer:
                         late.append((x, y, t))
                     else:
                         self._tile(jobs, lv, x, y, l, t)
-            stones = {}
-            sub_geo, sub_mat = lv.geo[x0:x1, y0:y1, l], lv.material[x0:x1, y0:y1, l]
-            for x, y in np.argwhere((sub_geo > 0) & (sub_mat > 0)):
-                x, y = int(x) + x0, int(y) + y0
-                if l == 0 and lv.geo[x, y, 0] == 7:
+            sub_geo = lv.geo[x0:x1, y0:y1, l]
+            for name in names:
+                mine = self._kind(lv, l, name)
+                if l == 0:
+                    mine &= lv.geo[..., 0] != 7
+                if not mine.any():
                     continue
-                name = lv.names[lv.material[x, y, l]]
-                if name in STONE and lv.geo[x, y, l] == 1:
-                    stones[(x, y)] = name
+                if (l, name) in self.placed:
+                    for x, y, t, state in self.placed[l, name][1]:
+                        if near(self._tile_box(t, x, y)):
+                            self._tile(jobs, lv, x, y, l, t, Random(state))
+                    continue
+                out = SPREAD.get(name, (0, 1))[1]
+                a, b = max(0, ax0 - out), max(0, ay0 - out)
+                cells = np.argwhere(mine[a:ax1 + out, b:ay1 + out]) + (a, b)
+                cells = cells[np.argsort(self.order[cells[:, 0], cells[:, 1], l], kind="stable")]
+                if name in SPREAD:
+                    jobs.flush()
+                    same = self._same(lv, l, name)
+                    self.trash += self.materials.draw(self.px, lv, l, name, cells.astype(np.int64), same,
+                                                      self._same(lv, l, "Trash"), clip)
+                elif name in CERAMIC:
+                    self._ceramic(jobs, lv, l, name, cells.tolist())
                 else:
-                    self._material(jobs, lv, x, y, l, name)
-            self._stones(jobs, lv, l, stones)
+                    for x, y in cells.tolist():
+                        self._material(jobs, lv, x, y, l, name)
 
             objs = lv.objects[x0:x1, y0:y1, l]
             if l < 2:
@@ -361,8 +627,8 @@ class Renderer:
             if l == 0:
                 for x, y in np.argwhere(sub_geo == 7):
                     self._entrance(jobs, lv, int(x) + x0, int(y) + y0)
-        self._run(jobs, clip)
-        K.merge_front(self.px, *clip)
+            jobs.finish()
+            K.merge_front(self.px, l, *clip)
 
         rubble = []
         for x, y, l in np.argwhere((lv.objects[x0:x1, y0:y1] & (1 << 11)) > 0):
@@ -378,6 +644,7 @@ class Renderer:
         self._run(rubble, clip)
         self._run(poles, clip)
 
+        self._trash(lv, clip)
         self._props(lv, clip, 0)
         self._effects(lv, area, clip)
         self._props(lv, clip, 1)
@@ -386,59 +653,205 @@ class Renderer:
             self._hole(holes, lv, int(x) + x0, int(y) + y0)
         self._run(holes, clip)
 
-    def _tile(self, jobs, lv, x, y, l, t):
-        (sw, sh), bf, tp = t["sz"], t.get("bftiles", 0), t.get("tp")
-        img = self.assets.image(t["nm"])
+    def _tile(self, jobs, lv, x, y, l, t, random=None):
+        """random: where the random numbers have got to, which for a tile on its own only depends on where it is."""
+        (sw, sh), bf, tp, tags = t["sz"], t.get("bftiles", 0), t.get("tp"), t.get("tags") or []
+        name = t["nm"]
+        img = self.assets.image(name)
         if img == BLANK:
-            self.missing.add(t["nm"])
+            self.missing.add(name)
             return
+        random = random or Random(lv.seed + l + 1 + x + 1 + (y + 1) * lv.size[0])
         dp = l * 10
         left, top = (x - (sw + 1) // 2 + 1 - bf) * 20, (y - (sh + 1) // 2 + 1 - bf) * 20
         w, h = (sw + 2 * bf) * 20, (sh + 2 * bf) * 20
         r = t.get("rnd", 1)
-        if r == -1:
-            var = 0
-            for dx, dy in ((-1, 0), (0, -1), (1, 0), (0, 1)):
-                if self._geo(lv, x + dx, y + dy, 0) in (0, 6):
-                    break
-                var += 1
-        else:
-            var = rnd(x, y, l, lv.seed) % max(1, r)
-        if "ramp" in (t.get("tags") or []):
-            var = 0 if self._geo(lv, x, y, 0) == 3 else 1
+
+        # painted colours and effect colours are to the right of the normal pictures
+        colours, rows = None, None
+        effect = "effectColorA" in tags or "effectColorB" in tags
+        if effect or "colored" in tags:
+            rows = jobs.glow if effect else jobs.paint
+            colours = self.assets.strength(name) if effect else self.assets.tones(name, "Graphics")
+
+        def put(u, v, first, last, box=None):
+            """A part of the picture for some sublayers. box: only this part of the tile."""
+            a, b, c, d = box or (0, 0, w, h)
+            jobs.append((img, u, v, c, d, left + a, top + b, c, d, first, last, 0, 0))
+            if rows is not None and last <= 30:
+                quad = [complex(left + a, top + b), complex(left + a + c, top + b), complex(left + a + c, top + b + d),
+                        complex(left + a, top + b + d)]
+                rows.append(jobs.row(colours, (u + w * max(1, r), v, c, d), quad, first, last))
 
         if tp == "box":
+            var = random(r) - 1
             n = sw * sh
             jobs.append((img, w * var, n * 20, w, h, left, top, w, h, 30 + l, 31 + l, 0, 0))
             k = 0
             for cx in range(sw):
                 for cy in range(sh):
                     gx, gy = left + (cx + bf) * 20, top + (cy + bf) * 20
+                    at = min(max(gx // 20, 0), lv.size[0] - 1), min(max(gy // 20, 0), lv.size[1] - 1)
+                    down, across = self.cut[0][at], self.cut[1][at]
                     for q in range(1, 11):
                         d = dp + 10 - q
-                        jobs.append((img, 40 - q, k * 20, 1, 20, gx + 15, gy, 5, 20, d, d + 1, 0, 0))
-                        jobs.append((img, 20 + q, k * 20, 1, 20, gx, gy, 5, 20, d, d + 1, 0, 0))
-                        jobs.append((img, 0, k * 20 + 20 - q, 20, 1, gx, gy + 15, 20, 5, d, d + 1, 0, 0))
-                        jobs.append((img, 0, k * 20 + q, 20, 1, gx, gy, 20, 5, d, d + 1, 0, 0))
+                        if not down:
+                            jobs.append((img, 40 - q, k * 20, 1, 20, gx + 15, gy, 5, 20, d, d + 1, 0, 0))
+                            jobs.append((img, 20 + q, k * 20, 1, 20, gx, gy, 5, 20, d, d + 1, 0, 0))
+                        if not across:
+                            jobs.append((img, 0, k * 20 + 20 - q, 20, 1, gx, gy + 15, 20, 5, d, d + 1, 0, 0))
+                            jobs.append((img, 0, k * 20 + q, 20, 1, gx, gy, 20, 5, d, d + 1, 0, 0))
                     k += 1
         elif tp == "voxelStructRockType":
-            end = min(30, dp + (20 if t.get("specs2") else 10))
-            for d in range(dp, end, 4):
-                v = rnd(x, y, l, d, lv.seed) % max(1, r)
-                jobs.append((img, w * v, 1, w, h, left, top, w, h, d, min(end, d + 4), 0, 0))
+            var, first = random(r) - 1, dp
+            end = min(30, dp + (20 if isinstance(t.get("specs2"), list) else 10))
+            for d in range(dp, end):
+                if d in (4, 8, 12):
+                    if d > first:
+                        put(w * var, 1, first, d)
+                    var, first = random(r) - 1, d
+            put(w * var, 1, first, end)
+        elif tp == "voxelStructSandType":
+            for d in range(dp + 1, min(30, dp + (21 if isinstance(t.get("specs2"), list) else 11))):
+                put(w * (random(r) - 1), 1, d, d + 1)
         else:
-            jobs.append((img, w * var, 1, w, h, left, top, w, h, 30 + l, 31 + l, 0, 0))
-            d = dp
-            for i, n in enumerate(t.get("repeatl") or [10]):
-                if d >= 30:
-                    break
-                jobs.append((img, w * var, h * i + 1, w, h, left, top, w, h, d, min(30, d + n), 0, 0))
-                d += n
+            boxes, var = [(0, 0, None)], 0
+            if tp in ("voxelStructRandomDisplaceVertical", "voxelStructRandomDisplaceHorizontal"):
+                # the picture is cut in two, and the parts swap places
+                high, cam = tp.endswith("Vertical"), lv.cameras[0]
+                away = x + 1 - whole(cam[0] / 20 - .49999) + 15 if high else y + 1 - whole(cam[1] / 20 - .49999) + 10
+                cut = Random(lv.seed + away)(h if high else w)
+                boxes = [(0, 0, (0, h - cut, w, cut)), (0, cut, (0, 0, w, h - cut))] if high else \
+                    [(0, 0, (w - cut, 0, cut, h)), (cut, 0, (0, 0, w - cut, h))]
+            elif r == -1:
+                for dx, dy in ((-1, 0), (0, -1), (1, 0), (0, 1)):
+                    if self._geo(lv, x + dx, y + dy, 0) in (0, 6):
+                        break
+                    var += 1
+            else:
+                var = random(r) - 1
+            if "ramp" in tags:
+                var = 0 if self._geo(lv, x, y, 0) == 3 else 1
+            for u, v, box in boxes:
+                put(w * var + u, 1 + v, 30 + l, 31 + l, box)
+                d = dp
+                for i, n in enumerate(t.get("repeatl") or [10]):
+                    if d >= 30:
+                        break
+                    put(w * var + u, h * i + 1 + v, d, min(30, d + n), box)
+                    d += n
+        for tag in tags:
+            self._tag(jobs, lv, x, y, l, t, tag.lower(), random)
+
+    def _tag(self, jobs, lv, x, y, l, t, tag, random):
+        """The extra parts that a tag gives a tile."""
+        image, dp, middle = self.assets.image, l * 10, complex(x * 20 + 10, y * 20 + 10)
+        front = 30 + l
+
+        def spin(name, half, layer, colour, count=1, at=middle, off=0.0):
+            img = image(name)
+            jobs.quad(img, None, turned(at, half, half, random(360) + off), layer, layer + count, colour)
+
+        def sign(parts, wide, high, at, layers, colour, way=None):
+            """parts: picture, piece of it, and where that goes. The edges are light and dark, and the middle has a colour."""
+            for off, c in EDGES + [(0, colour)]:
+                for img, src, place in parts:
+                    corners = box(at + complex(off, off), wide / 2, high / 2) if way is None else \
+                        turned(at + complex(off, off), wide / 2, high / 2, way)
+                    a, b, w, h = place
+                    quad = [lerp(lerp(corners[0], corners[1], i / wide), lerp(corners[3], corners[2], i / wide), j / high)
+                            for i, j in ((a, b), (a + w, b), (a + w, b + h), (a, b + h))]
+                    for first, last in layers if off or len(layers) == 1 else layers[-1:]:
+                        jobs.quad(img, src, quad, first, last, c)
+
+        def glow(name, at, wide, high, first, last, src=None):
+            img = self.assets.strength(name)
+            jobs.glow.append(jobs.row(img, src, box(at, wide / 2, high / 2), max(0, first), min(30, last)))
+
+        colour, plain = (5, tag[:-2]) if tag.endswith(" b") else (4, tag)
+        if tag == "chain holder":
+            end = lv.chains.get((x, y, l))
+            if end:
+                a, b = middle + 10.1 + 10.1j, complex(end[0] * 20 + 20.1, end[1] * 20 + 20.1)
+                steps, way = whole(abs(b - a) / 12 + .4999), towards(a, b)
+                wide, off = random(2) == 2, random(100) * 0.01
+                for q in range(1, steps + 1):
+                    jobs.quad(image("bigChainSegment"), (0, 0, 12, 20) if wide else (13, 0, 3, 20),
+                              turned(a + way * 12 * (q - off), 6 if wide else 2, 10, way=way), dp + 2, dp + 3, 1)
+                    wide = not wide
+        elif tag == "fanblade":
+            for layer in (8, 10) if l == 0 else (18, 20) if l == 1 else (23, 25):
+                spin("fanBlade", 23, layer, 2)
+        elif tag in ("big wheel", "sawblades"):
+            wheel = tag == "big wheel"
+            for layer in ((0, 7), (9, 17), (19, 27))[l]:
+                spin("Big Wheel Graf" if wheel else "sawbladeGraf", 90, layer, 2 if wheel else 3, 3 if wheel else 1,
+                     middle + 10 + 10j, 0.001)
+        elif tag == "randomcords":
+            layer = dp + random(9)
+            piece = random(7)
+            jobs.quad(image("randomCords"), (piece * 100 - 99, 1, 100, 100),
+                      turned(middle + 10j * t["sz"][1], 50, 50, random(60) - 30), layer)
+        elif plain == "big sign":
+            parts = [(image("bigSigns1"), (26 * random(20) - 26, 0, 26, 30), (3, 3, 26, 30)),
+                     (image("bigSigns1"), (26 * random(20) - 26, 0, 26, 30), (31, 3, 26, 30)),
+                     (image("bigSigns2"), (55 * random(14) - 55, 0, 55, 24), (3, 35, 55, 24))]
+            sign(parts, 60, 60, middle, [(front, front + 1)], colour)
+            glow("bigSignGradient", middle, 60, 60, dp - 1, dp + 2)
+        elif plain in ("big western sign", "big western sign tilted"):
+            parts = [(image("bigWesternSigns"), (36 * random(20) - 36, 0, 36, 48), (0, 0, 36, 48))]
+            sign(parts, 36, 48, middle + 10, [(front, front + 1)], colour, random(90) - 45.1 if "tilted" in tag else None)
+            glow("bigSignGradient", middle + 10, 50, 60, dp - 1, dp + 2)
+        elif "small asian sign" in tag:
+            sheet = "smallAsianSignsStation" if "station" in tag else "smallAsianSigns"
+            parts = [(image(sheet), (20 * random(14) - 20, 0, 20, 17), (0, 1, 20, 17))]
+            wall = "on wall" in tag
+            sign(parts, 20, 20, middle, [(dp + 8, dp + 10)] if wall else [(front, front + 1)], colour)
+            glow("bigSignGradient", middle, 26, 26, dp + 7 if wall else dp - 1, dp + 10 if wall else dp + 2)
+        elif plain in ("larger sign", "station larger sign"):
+            station = "station" in tag
+            parts = [(image("largerSignsStation" if station else "largerSigns"), (80 * random(14) - 80, int(station), 80, 100), (3, 3, 80, 100))]
+            sign(parts, 86, 106, middle + 10, [(dp, dp + 1), (dp + 1, dp + 2)], colour)
+            jobs.quad(parts[0][0], parts[0][1], box(middle + 10, 40, 50), dp, dp + 1, 256)
+            for _ in range(7 * 14):     # specks on the sign's light, which are too faint to matter here
+                if random(7) == 1:
+                    random(random(100))
+                elif random(7) == 1:
+                    random(random(60))
+            glow("largeSignGrad", middle + 10, 86, 106, dp, dp + 3, (0, 0, 86, 106))
+        elif tag == "station lamp":
+            random(1)
+            jobs.quad(image("StationLamp"), None, box(middle + 11 + 1j, 20, 10), front, front + 1, 4)
+            glow("StationLampGradient", middle + 11 + 1j, 40, 20, dp, dp + 3)
+        elif tag in ("lumiaireh", "lumiairev"):
+            w, h = (29, 11) if tag[-1] == "h" else (11, 29)
+            jobs.quad(image("Lumiaire" + tag[-1].upper()), None, box(middle + 10 + 10j, w, h), dp + 7, dp + 8, 4)
+            glow("Lum%sGrad" % tag[-1].upper(), middle + 10 + 10j, 2 * w, 2 * h, dp + 7, dp + 8)
+        elif tag == "harvester" and t["nm"] in HARVESTER_EYES:
+            dx, dy, name, more = HARVESTER_EYES[t["nm"]]
+            img = image(name)
+            if img != BLANK:
+                for side in (-1, 1):
+                    quad = turned(middle + complex(side * dx + more, dy), self.assets.w[img] / 2, self.assets.h[img] / 2, random(360))
+                    jobs.quad(img, None, quad, dp + 3, min(30, dp + 7), 2)
+        elif tag == "temple floor":
+            tiles = self.assets.by_category.get("Temple Stone", [])
+            if len(tiles) < 13:
+                return
+            before, after = [0 <= a < lv.size[0] and lv.tiles[lv.head[a, y, l]] == "Temple Floor" for a in (x - 8, x + 8)]
+            self._tile(jobs, lv, x - 4 if before else x - 3, y - 1, l, tiles[12 if before else 6], random)
+            if not after:
+                self._tile(jobs, lv, x + 4, y - 1, l, tiles[7], random)
 
     @staticmethod
     def _geo(lv, x, y, l):
         w, h = lv.size
         return lv.geo[x, y, l] if 0 <= x < w and 0 <= y < h else 1
+
+    def _same(self, lv, l, name):
+        """Which cells continue a material, with one cell around the level."""
+        mine = self._kind(lv, l, name) & (lv.geo[..., l] <= 5)
+        return np.pad(mine, 1, constant_values=name == lv.default_material)
 
     def _open(self, lv, x, y, l, name):
         """Does this neighbour continue the same material?"""
@@ -453,45 +866,42 @@ class Renderer:
         if g > 6 or name == "Invisible":
             return
         custom = self.assets.materials.get(name)
+        if custom:
+            self._custom(jobs, lv, x, y, l, custom)
+            return
+        if name == "Sheet Metal":
+            img = self.assets.image("Sheet MetalWVTile")
+            for d in range(10):
+                jobs.append((img, (int(g) - 1) * 20, d * 20 + 1, 20, 20, x * 20, y * 20, 20, 20, l * 10 + d, l * 10 + d + 1, 0, 0))
+            return
+        glass = name == "Stained Glass"
         sheet_name = "tileSet" + ("ScaffoldingDR" if name == "Scaffolding" else name)
         sheet = self.assets.image(sheet_name)
         if sheet == BLANK:
-            if not custom:
-                self.missing.add(name)
+            self.missing.add(name)
             sheet_name = "tileSetStandard"
             sheet = self.assets.image(sheet_name)
         dp, X, Y = l * 10, x * 20, y * 20
 
         if g == 6:
-            floor = self.assets.image(sheet_name + "Floor")
-            if floor != BLANK:
-                self._tile(jobs, lv, x, y, l, {"nm": sheet_name + "Floor", "sz": (1, 1), "tp": "voxelStruct",
-                                               "repeatl": [6, 1, 1, 1, 1], "bftiles": 1, "rnd": 1})
+            floor = "SGFL" if glass else sheet_name + "Floor"
+            if self.assets.image(floor) != BLANK:
+                self._tile(jobs, lv, x, y, l, {"nm": floor, "sz": (1, 1), "tp": "voxelStruct", "rnd": 1,
+                                               "repeatl": [10] if glass else [6, 1, 1, 1, 1], "bftiles": 0 if glass else 1})
+            if glass:
+                self._glass(jobs, lv, x, y, l, 0, 10)
             return
 
         if g == 1:
             for sx, sy, row in ((-1, -1, 2), (1, -1, 4), (1, 1, 6), (-1, 1, 8)):
-                a, b = self._open(lv, x + sx, y, l, name), self._open(lv, x, y + sy, l, name)
-                if a and b:
-                    if self._open(lv, x + sx, y + sy, l, name):
-                        col, row = 10, 2
-                    else:
-                        col = 8
-                elif b:
-                    col = 4
-                    row = {6: 4, 8: 2}.get(row, row)
-                elif a:
-                    col = 6
-                    row = {4: 2, 8: 6}.get(row, row)
-                else:
-                    col = 2
+                col, row = self._corner(self._open(lv, x + sx, y, l, name), self._open(lv, x, y + sy, l, name),
+                                        self._open(lv, x + sx, y + sy, l, name), row)
                 u, v = (col - 1) * 10 - 5, (row - 1) * 10 - 5
                 qx, qy = X + (5 if sx > 0 else -5), Y + (5 if sy > 0 else -5)
                 jobs.append((sheet, u, v, 20, 20, qx, qy, 20, 20, 30 + l, 31 + l, 0, 0))
                 jobs.append((sheet, u + 120, v, 20, 20, qx, qy, 20, 20, dp + 1, dp + 10, 0, 0))
         else:
-            sides = {2: ((-1, 0), (0, 1)), 3: ((0, 1), (1, 0)), 4: ((-1, 0), (0, -1)), 5: ((0, -1), (1, 0))}[int(g)]
-            for i, (dx, dy) in enumerate(sides):
+            for i, (dx, dy) in enumerate(SLOPE_SIDES[int(g)]):
                 u, v = 5 + 60 * i, 85 + 30 * (int(g) - 2)
                 if self._open(lv, x + dx, y + dy, l, name):
                     u += 30
@@ -505,30 +915,145 @@ class Renderer:
             if tex != BLANK:
                 u, v = ((x + 1) % repeat * 20, (y + 1) % repeat * 20) if repeat > 1 else (0, 0)
                 jobs.append((tex, u, v, 20, 20, X, Y, 20, 20, dp, dp + 1, 0, mask))
-        elif custom and isinstance(custom.get("texture"), dict):
-            tex = self.assets.image(name + "Texture", "Materials")
-            if tex != BLANK:
-                tw, th = custom["texture"]["sz"]
-                d = dp
-                for i, n in enumerate(custom["texture"].get("repeatl") or [1]):
-                    jobs.append((tex, x % tw * 20, (y % th + th * i) * 20, 20, 20, X, Y, 20, 20,
-                                 d, min(dp + 10, d + n), 0, mask))
-                    d += n
+        if glass:
+            self._glass(jobs, lv, x, y, l, mask, 20)
 
-    def _stones(self, jobs, lv, l, cells):
-        left = dict(cells)
-        for (x, y), name in sorted(cells.items(), key=lambda c: rnd(c[0][0], c[0][1], l, lv.seed)):
-            if (x, y) not in left:
+    @staticmethod
+    def _corner(a, b, c, row):
+        """Which part of a sheet a quarter of a cell uses. a, b, c: does the material go on beside, above or below, and in the corner."""
+        if a and b:
+            return (10, 2) if c else (8, row)
+        if b:
+            return 4, {6: 4, 8: 2}.get(row, row)
+        if a:
+            return 6, {4: 2, 8: 6}.get(row, row)
+        return 2, row
+
+    def _custom(self, jobs, lv, x, y, l, m):
+        """A material from the material list."""
+        g, name, dp, X, Y = int(lv.geo[x, y, l]), m["nm"], l * 10, x * 20, y * 20
+        if any(m.get(part) for part in ("autofit", "pattern", "trash", "densepipelike", "pipelike")):
+            self.missing.add(name)
+
+        def slices(part, file, u, v, w, h, step, high, at, across, mask=0, wide=1):
+            """high: how much further down the next slice is. across: how far to the right the colours are."""
+            img, d, tags = self.assets.image(file, "Materials"), dp, part.get("tags") or []
+            if img == BLANK:        # some materials come without pictures for slopes, floors or their texture
+                if part is m.get("block"):
+                    self.missing.add(name)
+                return
+            kind = "glow" if "effectColorA" in tags or "effectColorB" in tags else "paint" if "colored" in tags else None
+            for i, n in enumerate(part.get("repeatl") or [1]):
+                last = min(30, d + n)
+                if d < last:
+                    jobs.append((img, u, v + high * i, w, h, *at, w, h, d, last, 0, mask))
+                    if kind:
+                        colours = self.assets.strength(file, "Materials") if kind == "glow" else self.assets.tones(file, "Materials")
+                        quad = [complex(at[0] + a, at[1] + b) for a, b in ((0, 0), (w, 0), (w, h), (0, h))]
+                        getattr(jobs, kind).append(jobs.row(colours, (u + across, v + high * i, w, h), quad, d, last))
+                d += n
+
+        texture = m.get("texture")
+        if isinstance(texture, dict) and (g < 6 or "textureOnFloor" in (texture.get("tags") or [])):
+            tw, th = texture["sz"]
+            slices(texture, name + "Texture", (x + 1) % tw * 20, (y + 1) % th * 20 + 1, 20, 10 if g == 6 else 20, 0, th * 20,
+                   (X, Y), tw * 20, g if 1 < g < 6 else 0)
+
+        part = m.get("block" if g == 1 else "floor" if g == 6 else "slope")
+        if not isinstance(part, dict):
+            return
+        many = max(1, part.get("rnd", 1))
+        if g == 1:
+            for i, (sx, sy, row) in enumerate(((-1, -1, 2), (1, -1, 4), (1, 1, 6), (-1, 1, 8))):
+                col, row = self._corner(self._open(lv, x + sx, y, l, name), self._open(lv, x, y + sy, l, name),
+                                        self._open(lv, x + sx, y + sy, l, name), row)
+                slices(part, name, col * 10 - 15 + 100 * (rnd(x, y, l, i, lv.seed) % many), row * 10 - 15, 20, 20, 0, 80,
+                       (X + 5 * sx, Y + 5 * sy), 100 * many)
+        elif g == 6:
+            size = 20 + 40 * part.get("bftiles", 0)
+            slices(part, name + "Floor", size * (rnd(x, y, l, lv.seed) % many), 1, size, size, 0, size,
+                   (X + 10 - size // 2, Y + 10 - size // 2), size * many)
+        else:
+            for i, (dx, dy) in enumerate(SLOPE_SIDES[g]):
+                u = 5 + 60 * i + 120 * (rnd(x, y, l, i, lv.seed) % many) + (30 if self._open(lv, x + dx, y + dy, l, name) else 0)
+                slices(part, name + "Slopes", u, 5 + 30 * (g - 2), 30, 30, 0, 130, (X - 5, Y - 5), 120 * many)
+
+    def _glass(self, jobs, lv, x, y, l, mask, high):
+        """The window of stained glass, over the normal frame."""
+        kind, first, second = "1", "A", "B"
+        letters = {"EffectColor1": "A", "EffectColor2": "B", "None": "C"}
+        for e in lv.effects:
+            if e["name"] == "Stained Glass Properties" and e["matrix"].shape == lv.size and e["matrix"][x, y] >= 1:
+                options = list(e["options"].values())[1:4]
+                if len(options) == 3:
+                    kind = options[0] if options[0] in ("1", "2", "3") else "1"
+                    first, second = letters.get(options[1], "A"), letters.get(options[2], "B")
+        X, Y, dp, image = x * 20, y * 20, l * 10, self.assets.image
+        for img, colour, a, b in ((image("SG%sSocket" % kind), 2, 0, 2), (image("SG" + kind + first + second), 0, 1, 2)):
+            jobs.append((img, 0, 0, 20, high, X, Y, 20, high, dp + a, dp + b, colour, mask))
+        jobs.glow.append(jobs.row(self.assets.strength("SG%sGrad" % kind), (0, 0, 20, high),
+                                  box(complex(X + 10, Y + high / 2), 10, high / 2), dp + 1))
+
+    def _ceramic(self, jobs, lv, l, name, cells):
+        """Ceramic tiles, which an effect can shake loose."""
+        image, dp, tint, pxl = self.assets.image, l * 10, CERAMIC[name], self.assets.image("pxl")
+        mess = np.zeros(lv.size)
+        painted = 0
+        for e in lv.effects:
+            if e["name"] == "Ceramic Chaos" and e["matrix"].shape == lv.size:
+                first, last = LAYERS.get(e["options"].get("Layers"), (0, 30))
+                if first <= dp < last:
+                    mess = np.maximum(mess, e["matrix"] * 0.01)
+                    if "Colored" in list(e["options"].values())[1:2] and not tint:
+                        painted = self.assets.tone((239, 234, 224))
+        bright = tint or painted
+        for x, y in cells:
+            g = int(lv.geo[x, y, l])
+            if not 1 <= g <= 6:
                 continue
-            small, big = STONE[name]
-            block = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)]
-            use = small
-            if big and all(left.get(c) == name for c in block):
-                use = big
-            for c in block if use == big else [(x, y)]:
-                left.pop(c, None)
-            if use in self.assets.tiles:
-                self._tile(jobs, lv, x, y, l, self.assets.tiles[use])
+            random = Random(lv.seed + l + 1 + x + 1 + (y + 1) * lv.size[0])
+            chaos, kind = float(mess[x, y]), ("", "", "NE", "NW", "SE", "SW", "FL")[g]
+            lft, tp, rght, bttm = (int(not 1 <= self._geo(lv, x + a, y + b, l) <= 6) for a, b in ((-1, 0), (0, -1), (1, 0), (0, 1)))
+            pos, cube, floor = complex(x * 20 + 10, y * 20 + 10), chaos ** 3, g == 6
+
+            def put(img, x0, y0, x1, y1, first, last, colour):
+                jobs.quad(img, None, [pos + complex(*c) for c in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))], dp + first, dp + last, colour)
+
+            put(pxl if g == 1 else image("ceramicTileSilhCP" + kind), -10 + lft, -10 + tp, 10 - rght,
+                (10 - bttm) // 2 if floor else 10 - bttm, 1, 10, 2 if bright else 1)
+            put(image("ceramicTileSocket" + kind), -8, -8, 8, 4 if floor else 8, 1, 2, 1 if bright else 2)
+            low = 4 if floor else 9
+            for is_open, shapes, side, edge in ((lft, (1, 2, 4, 6), (-11, -9, -9, low), (-11, -9, -9, -8)),
+                                                (rght, (1, 3, 5, 6), (9, -9, 11, low), (9, -9, 11, -8)),
+                                                (tp, (1, 4, 5, 6), (-9, -11, 9, -9), (-9, -11, -8, -9)),
+                                                (bttm, (1, 2, 3), (-9, 9, 9, 11), (-9, 9, -8, 11))):
+                if g in shapes and (random(120) > cube * 100) & is_open:
+                    put(pxl, *side, 2, 9, tint or 2)
+                    put(pxl, *edge, 2, 9, tint or 3)
+                    if tint:
+                        jobs.glow.append(jobs.row(pxl, None, [pos + complex(side[i], side[j]) for i, j in ((0, 1), (2, 1), (2, 3), (0, 3))],
+                                                  dp + 2, dp + 9, 255))
+            pos += complex(random(13) - 7, random(13) - 7) * cube * random(100) * 0.01
+            if (random(300 - 298 * cube) > 1) | (chaos == 0):
+                turn = 1
+                if random(100) < chaos * 100:
+                    turn = whole(random(1000 + 4000 * chaos) * chaos)
+                    for _ in range(int((1.0 - chaos) * 4)):
+                        turn = random(turn)
+                        if turn == 1:
+                            break
+                quad = box(pos, 9, 9)
+                if floor:
+                    quad[2:] = [pos + 9 + 4j, pos - 9 + 4j]
+                if turn > 1:
+                    turn = (turn - 1) * (-1 if random(2) == 1 else 1)
+                    quad = turned(pos if not floor else pos - 2.5j, 9, 6.5 if floor else 9, -90.05122 + turn * 0.01)
+                shape = image("ceramicTileSilh" + kind)
+                jobs.quad(shape if tint else image("ceramicTile" + kind), None, quad, dp, colour=tint)
+                if tint:
+                    jobs.glow.append(jobs.row(self.assets.strength("ceramicTileSilh2" + kind), None, quad, dp))
+                elif painted:
+                    jobs.paint.append(jobs.row(shape, None, quad, dp, colour=painted))
 
     def _shortcut(self, jobs, lv, x, y, l):
         w, h = lv.size
@@ -538,7 +1063,7 @@ class Renderer:
 
         name = "shortCutHorizontal" if has(x - 1, y) and has(x + 1, y) else \
             "shortCutVertical" if has(x, y - 1) and has(x, y + 1) else "shortCutTile"
-        self._tile(jobs, lv, x, y, l, {"nm": name, "sz": (1, 1), "tp": "voxelStruct", "repeatl": [1, 9]})
+        self._tile(jobs, lv, x, y, l, {"nm": name, "sz": (1, 1), "tp": "voxelStruct", "repeatl": [1, 9], "rnd": 1})
 
     @staticmethod
     def _trace(lv, x, y):
@@ -599,10 +1124,24 @@ class Renderer:
 
     # ---- props and effects ---------------------------------------------------------------------------------------
 
+    def need(self, name):
+        """Painted colours and effect colours take a lot of memory, so there is only room for them once something has them."""
+        if getattr(self, name) is None:
+            setattr(self, name, np.zeros(self.px.shape[:2] + (30,), np.uint8))
+        return getattr(self, name)
+
     def need_tones(self):
-        """Painted colours take a lot of memory, so there is only room for them once something has them."""
-        if self.dc is None:
-            self.dc = np.zeros(self.px.shape[:2] + (30,), np.uint8)
+        self.need("dc")
+
+    def _trash(self, lv, clip):
+        """The props that large trash is made of."""
+        drawer = PropDrawer(self, lv, clip)
+        for layer, (name, _, info, folder), quad, seed in self.trash:
+            try:
+                drawer.draw([-layer, name, None, [(c.real * 0.8, c.imag * 0.8) for c in quad], {"seed": seed}], info, folder)
+            except (OSError, KeyError, IndexError, TypeError, ValueError, ZeroDivisionError):
+                self.missing.add(name)
+        drawer.flush()
 
     def _props(self, lv, clip, when):
         drawer = PropDrawer(self, lv, clip)
@@ -631,10 +1170,7 @@ class Renderer:
         t = self.assets.tiles.get(name)
         if not t or t.get("tp") == "box":
             return None, ""
-        bf = t.get("bftiles", 0)
-        return {"tp": "variedStandard" if t.get("rnd", 1) > 1 else "standard", "colortreatment": "standard",
-                "sz": (t["sz"][0] + 2 * bf, t["sz"][1] + 2 * bf), "repeatl": t.get("repeatl") or [10],
-                "vars": t.get("rnd", 1), "tags": t.get("tags") or []}, "Graphics"
+        return self.assets.tile_prop(t), "Graphics"
 
     def _effects(self, lv, area, clip):
         w, h = lv.size
@@ -644,8 +1180,7 @@ class Renderer:
             m = e["matrix"]
             if m.shape != (w, h):
                 continue
-            la, lb = {"1": (0, 10), "2": (10, 20), "3": (20, 30), "1:st and 2:nd": (0, 20),
-                      "2:nd and 3:rd": (10, 30)}.get(e["options"].get("Layers"), (0, 30))
+            la, lb = LAYERS.get(e["options"].get("Layers"), (0, 30))
             around = (max(0, area[0] - 1), max(0, area[1] - 3), min(w, area[2] + 1), min(h, area[3] + 1))
             if e["name"] in SLIMES:
                 K.slime(self.px, m, solid, e["open"], e["repeats"] or 130.0, la, lb, lv.seed, *around, *clip)
@@ -654,7 +1189,8 @@ class Renderer:
             elif e["name"] in ("BlackGoo", "Super BlackGoo"):
                 K.black_goo(self.px, self.goo, m, 0, lv.seed, *clip)
             elif m.any():
-                self.missing.add(e["name"])
+                if e["name"] not in ("Ceramic Chaos", "Stained Glass Properties"):      # materials use these themselves
+                    self.missing.add(e["name"])
 
     # ---- pipe lines and symbols, which the game draws on top of the room ---------------------------------------------
 
@@ -662,7 +1198,7 @@ class Renderer:
     def _on_screen(x, y, camera, depth):
         """Where the middle of a cell (in room pixels) appears for this camera, at a depth of -5 to 25."""
         k = 1 + 0.0025 * depth
-        px, py = camera[0] + 700, camera[1] + 800 / 3
+        px, py = camera[0] + 700, camera[1] + 266
         return (x - px) / k + px, (y - py) / k + py
 
     def pipe_lines(self, camera):
@@ -698,7 +1234,7 @@ class Renderer:
     @staticmethod
     def _from_screen(xs, ys, camera, l):
         k = 1 + 0.0025 * (l - 5)
-        px, py = camera[0] + 700, camera[1] + 800 / 3
+        px, py = camera[0] + 700, camera[1] + 266
         return np.floor((xs + 0.5 - px) * k + px).astype(int), np.floor((ys + 0.5 - py) * k + py).astype(int)
 
     def pipe_symbols(self, camera):
@@ -756,5 +1292,5 @@ class Renderer:
         for i, (deg, strength) in enumerate(lv.camera_quads[camera]):
             rad = -2 * math.pi * (deg + 90) / 360
             corners[i] = (-math.cos(rad) * strength, math.sin(rad) * strength)
-        K.compose(self.px, K.NO_TONES if self.dc is None else self.dc, out, left, top, cx, cy, corners, lut, np.uint32(sky))
+        K.compose(self.px, *(K.NO_TONES if a is None else a for a in (self.dc, self.fx)), out, left, top, cx, cy, corners, lut, np.uint32(sky))
         return out, left, top
