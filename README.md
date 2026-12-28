@@ -22,7 +22,7 @@ Keep both open. The bottom bar says `live` when unsaved edits are coming through
 - **Send to mod** renders the room and puts it in your mod. **Send changed** does that for several rooms at once. See below.
 - **Pipe lines** shows the route of every pipe and the symbol in its entrance: an arrow for a pipe within the room, three bars for a room exit. Dens have no symbol, as in the game. The lines are always lit here; in the game they are dark until a pulse or a creature runs along them.
 - **Real render when idle** runs Rained's own renderer in the background once you pause, then swaps the result in. It takes about 20 seconds and is cancelled if you edit again.
-- The **green line** under the picture shows how far a render is. Rained only reports when each camera is done, so in between it is an estimate from your earlier renders.
+- The **green line** under the picture shows how far sending to your mod is. Rained only reports when each camera is done, so in between it is an estimate from your earlier renders.
 
 To look at one file without the live link, drop a level's `.txt` onto the program, or run it with the path: `"Rained visualiser.exe" path\to\room.txt`
 

@@ -164,7 +164,6 @@ class Worker(threading.Thread):
         self.pictures = {}              # small image files that have been read
         self.pipes = settings["pipes"]
         self.real_on = settings["real_render"]
-        self.real_progress = None       # of the real render that is running
         self.sending = False            # a room is being rendered for the mod, so leave the processor to that
         self.centre = None              # middle of the view, used to choose the camera
         self.live = False
@@ -487,7 +486,7 @@ class Worker(threading.Thread):
         rained = self.settings["rained_dir"]
         levels = os.path.join(self.data_dir, "Levels")
         try:
-            progress = self.real_progress = Progress(self.settings["render_times"])
+            progress = Progress(self.settings["render_times"])      # not shown, but it times this PC
             progress.start(1)
             render([os.path.join(rained, "Rained.Console.exe"), "--no-autoloads", "--render", target], rained, progress,
                    lambda process: setattr(self, "real_proc", process))
@@ -495,11 +494,9 @@ class Worker(threading.Thread):
                 raw = np.array(im.convert("RGB"))
             self.real_done, self.settings["render_times"] = (want, raw), progress.times
             self._emit_real(want[1])
-            self.out.put(("rendered", None))
         except OSError:
             pass
         finally:
-            self.real_progress = None
             self._clean_levels()
 
     def _clean_levels(self):
@@ -815,9 +812,6 @@ class Window(QMainWindow):
                     self._show_links()
             elif kind == "sent":
                 self._sent(*value)
-            elif kind == "rendered":
-                if not self.sender:
-                    self.line.finish()
             elif kind == "real":
                 self.canvas.real = value
                 self.canvas.update()
@@ -1108,15 +1102,12 @@ class Window(QMainWindow):
             self._send_begin()
 
     def _show_progress(self):
-        """Keep the green line up to date: a room being sent first, otherwise the real render."""
-        real = self.worker.real_progress
+        """Keep the green line up to date while rooms are being sent."""
         if self.sender:
             part, what = self.sender.progress.part(), f"Rendering {self.sender.room} for your mod"
             if self.batch_total:
                 part = (self.batch_total - len(self.batch) - 1 + part) / self.batch_total
                 what = f"Sending {self.batch_total} rooms"
-        elif real:
-            part, what = real.part(), "Real render"
         else:
             part, what = None, ""
         self.line.show_part(part, what)
