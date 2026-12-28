@@ -7,10 +7,13 @@ import glob
 import os
 import re
 
+import numpy as np
+
 from roomsettings import mods_folder
 
 CLOSED = "DISCONNECTED"
 NEAR = 8        # tiles a pipe may have moved and still count as the same one
+AIR, SOLID, SLOPE, WALL, POLE, PIPE = range(6)      # what file_map tells apart
 
 
 class Exit:
@@ -48,15 +51,49 @@ def level_exits(lv, follow):
     return sorted(found, key=lambda e: (e.end[1], e.end[0]))
 
 
-def file_exits(path):
-    """Exits of a finished room file, or None if it isn't one."""
+def level_map(lv):
+    """The same as file_map, for a room that is open in Rained."""
+    left, top, right, bottom = lv.border
+    part = slice(left, lv.size[0] - right), slice(top, lv.size[1] - bottom)
+    geo, things = lv.geo[part][..., 0], lv.objects[part][..., 0]
+    out = np.where(lv.geo[part][..., 1] == 1, WALL, AIR).astype(np.uint8)
+    out[(things & (1 << 1 | 1 << 2)) != 0] = POLE
+    out[(geo >= 2) & (geo <= 6)] = SLOPE
+    out[geo == 1] = SOLID
+    out[(geo == 7) | ((things & (1 << 5 | 1 << 6)) != 0)] = PIPE
+    return out.T
+
+
+def _file_tiles(path):
+    """{(x, y): [terrain, extras...]} and the size of a finished room file, or None if it isn't one."""
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             lines = f.read().replace("\r", "").split("\n")
         w, h = map(int, lines[1].split("|")[0].split("*"))
-        tiles = {(i // h, i % h): t.split(",") for i, t in enumerate(lines[11].split("|")[:w * h])}
+        return {(i // h, i % h): t.split(",") for i, t in enumerate(lines[11].split("|")[:w * h])}, (w, h)
     except (OSError, ValueError, IndexError):
         return None
+
+
+def file_map(path):
+    """What is where in a finished room file, as an array of rows, or None if it isn't one."""
+    found = _file_tiles(path)
+    if not found:
+        return None
+    tiles, (w, h) = found
+    out = np.full((h, w), SOLID, np.uint8)
+    for (x, y), (terrain, *extras) in tiles.items():
+        out[y, x] = PIPE if terrain == "4" or "3" in extras or "4" in extras else SOLID if terrain == "1" else \
+            SLOPE if terrain in "23" else POLE if "1" in extras or "2" in extras else WALL if "6" in extras else AIR
+    return out
+
+
+def file_exits(path):
+    """Exits of a finished room file, or None if it isn't one."""
+    found = _file_tiles(path)
+    if not found:
+        return None
+    tiles, (w, h) = found
     ends = sorted((p for p, t in tiles.items() if "4" in t[1:]), key=lambda p: (p[1], p[0]))
     return [Exit(end, _mouth(tiles, end), (w, h)) for end in ends]
 
@@ -183,7 +220,8 @@ class RoomLinks:
         self.path = whole if os.path.isfile(whole) and not os.path.isfile(extra) else extra
         self.map_path = os.path.join(self.mod, "modify", "world", self.region, f"map_{self.region}.txt")
         self.base = {} if self.path == whole else parse(read(os.path.join(self.game, "world", self.region, name)))
-        self.counts = {}
+        self.counts, self.maps = {}, {}
+        self.seen = {}          # {room: (exits, map)} for rooms that have been open in Rained, which may be newer
         self.reload()
 
     def _stamp(self):
@@ -224,8 +262,8 @@ class RoomLinks:
         self.reload()
         return True
 
-    def exits_in_file(self, name):
-        """The exits of the copy of a room the game would load, or None."""
+    def _from_file(self, name, cache, look):
+        """look(path) for the copy of a room the game would load, or None. Remembered until the file changes."""
         name = name.lower()
         paths = [os.path.join(self.mod, "world", self.region + "-rooms", name + ".txt"),
                  os.path.join(self.game, "world", self.region + "-rooms", name + ".txt")]
@@ -233,9 +271,24 @@ class RoomLinks:
         if not path:
             return None
         stamp = os.stat(path).st_mtime_ns
-        if self.counts.get(name, (None,))[0] != (path, stamp):
-            self.counts[name] = (path, stamp), file_exits(path)
-        return self.counts[name][1]
+        if cache.get(name, (None,))[0] != (path, stamp):
+            cache[name] = (path, stamp), look(path)
+        return cache[name][1]
+
+    def exits_in_file(self, name):
+        return self._from_file(name, self.counts, file_exits)
+
+    def saw(self, name, exits, tiles):
+        """Remember a room as it is in Rained."""
+        self.seen[name.upper()] = exits, tiles
+
+    def layout(self, name):
+        """(exits, map) of another room, matching the exits its links are for, or None if neither copy does."""
+        n = len(self.links.get(name, []))
+        if name in self.seen and len(self.seen[name][0]) == n:
+            return self.seen[name]
+        exits = self.exits_in_file(name)
+        return (exits, self._from_file(name, self.maps, file_map)) if exits is not None and len(exits) == n else None
 
     def _mouths(self, name, height):
         """{other room: where the pipe to it opens} for a room, as noted on the in-game map."""
@@ -301,7 +354,7 @@ class RoomLinks:
             theirs = self.links.get(other, [])
             if other == name or other in used or other.startswith("GATE") or not (CLOSED in theirs or other == now):
                 continue
-            if other not in self.fitted and len(theirs) != len(self.exits_in_file(other) or []):
+            if other not in self.fitted and not self.layout(other):
                 continue                                    # its line doesn't match the room, so the numbers mean nothing
             for i, e in enumerate(theirs):
                 if e == CLOSED and other in self.base:

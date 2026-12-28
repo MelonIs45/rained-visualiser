@@ -1,7 +1,10 @@
 """The room links panel: where each exit of the room leads."""
 from PyQt6.QtCore import QProcess, Qt, pyqtSignal
-from PyQt6.QtWidgets import (QComboBox, QDockWidget, QGridLayout, QLabel, QPushButton, QScrollArea, QVBoxLayout,
-                             QWidget)
+from PyQt6.QtWidgets import (QComboBox, QDockWidget, QGridLayout, QLabel, QPushButton, QScrollArea, QToolButton,
+                             QVBoxLayout, QWidget)
+
+import roomlinks
+from roommap import RoomMap
 
 
 class ExitBox(QComboBox):
@@ -21,6 +24,7 @@ class LinksPanel(QDockWidget):
         self.setObjectName("room-links")
         self.setAllowedAreas(Qt.DockWidgetArea.LeftDockWidgetArea | Qt.DockWidgetArea.RightDockWidgetArea)
         self.links, self.room, self.exits, self.boxes, self.shown = None, "", [], [], None
+        self.active, self.numbers, self.maps = 0, [], []        # active: the exit the maps are for
         inner = QWidget()
         box = QVBoxLayout(inner)
         self.intro = QLabel()
@@ -34,6 +38,12 @@ class LinksPanel(QDockWidget):
         box.addLayout(self.grid)
         box.addSpacing(8)
         box.addWidget(self.notes)
+        self.ask = QLabel()
+        self.ask.setWordWrap(True)
+        self.map_box = QVBoxLayout()
+        self.map_box.setSpacing(10)
+        box.addWidget(self.ask)
+        box.addLayout(self.map_box)
         box.addStretch(1)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -61,6 +71,8 @@ class LinksPanel(QDockWidget):
 
     def show_room(self, links, room, exits):
         """links is None when no mod has the room yet."""
+        if room != self.room:
+            self.active = 0
         self.links, self.room, self.exits = links, room, exits
         self.refresh()
 
@@ -68,10 +80,8 @@ class LinksPanel(QDockWidget):
         room, number = target
         if number is None:
             return room
-        there = self.links.exits_in_file(room) or []
-        side = f" ({there[number].side()})" if len(there) == len(self.links.links.get(room, [])) and number < len(there) \
-            else ""
-        return f"{room}, exit {number + 1}{side}"
+        layout = self.links.layout(room)
+        return f"{room}, exit {number + 1}" + (f" ({layout[0][number].side()})" if layout else "")
 
     def refresh(self):
         links, room = self.links, self.room.upper()
@@ -86,6 +96,8 @@ class LinksPanel(QDockWidget):
                 rows.append((e.side(), now, options, e.mouth is not None))
             notes = links.problems(room)
         changes = links.changes() if links else {}
+        self.active = min(self.active, max(0, len(rows) - 1))
+        self._show_maps(rows)
         state = (room, rows, notes, list(changes), bool(links))
         if state == self.shown:
             return                  # don't close a list the user has open
@@ -94,9 +106,15 @@ class LinksPanel(QDockWidget):
             old = self.grid.takeAt(0).widget()
             old.hide()              # it is only deleted later on
             old.deleteLater()
-        self.boxes = []
+        self.boxes, self.numbers = [], []
         for i, (side, now, options, open_end) in enumerate(rows):
-            number, place, box = QLabel(f"<b>{i + 1}</b>"), QLabel(side), ExitBox()
+            number, place, box = QToolButton(), QLabel(side), ExitBox()
+            number.setText(str(i + 1))
+            number.setCheckable(True)
+            number.setChecked(i == self.active)
+            number.setToolTip("Show the rooms this exit could lead to")
+            number.clicked.connect(lambda _, i=i: self.choose(i))
+            self.numbers.append(number)
             for text, target in options:
                 box.addItem(text, target)
             box.setCurrentIndex([t for _, t in options].index(now))
@@ -113,7 +131,8 @@ class LinksPanel(QDockWidget):
         self.intro.setText(
             f"No mod has a room called {self.room} yet. Click Send to mod first, then link it here."
             if not links else "This room has no exits. In Rained, end a pipe with a room exit to add one."
-            if not self.exits else "Where each exit leads. The numbers are on the picture.")
+            if not self.exits else "Where each exit leads. Click an exit's number, here or on the picture, then the pipe "
+                                   "it should lead to.")
         self.notes.setText("\n\n".join("⚠ " + n for n in notes))
         n = len(changes)
         self.save_button.setText("Save links" + (f" ({n} room{'s' if n > 1 else ''})" if n else ""))
@@ -122,7 +141,50 @@ class LinksPanel(QDockWidget):
         self.undo_button.setEnabled(bool(links and links.touched))
         self.map_button.setVisible(bool(links and links.map_script()))
 
+    def choose(self, index):
+        """Show the rooms this exit could lead to."""
+        if index < len(self.exits):
+            self.active = index
+            for i, b in enumerate(self.numbers):
+                b.setChecked(i == index)
+            self.refresh()
+            self.changed.emit()
+
+    def _show_maps(self, rows):
+        """Maps of the rooms the chosen exit could lead to, with their exits numbered."""
+        now, options = rows[self.active][1:3] if rows else (None, [])
+        targets = [t for _, t in options if t and t[1] is not None]
+        rooms = list(dict.fromkeys(t[0] for t in targets))
+        if now and now[0] in rooms:
+            rooms.insert(0, rooms.pop(rooms.index(now[0])))
+        if sorted(rooms) != sorted(m.room for m in self.maps):      # keep their places while only a link changes
+            for old in self.maps:
+                self.map_box.removeWidget(old)
+                old.hide()
+                old.deleteLater()
+            self.maps = [RoomMap(name) for name in rooms]
+            for m in self.maps:
+                m.picked.connect(lambda name, n: self._picked(self.active, (name, n)))
+                self.map_box.addWidget(m)
+        for m in self.maps:
+            exits, tiles = self.links.layout(m.room) or ([], None)
+            states = []
+            for i, leads in enumerate(self.links.links[m.room][:len(exits)]):
+                if (m.room, i) == now:
+                    states.append(("linked", f"Exit {self.active + 1} leads here"))
+                elif (m.room, i) in targets:
+                    states.append(("free", f"Lead exit {self.active + 1} here"))
+                else:
+                    states.append(("taken", "Can't be used" if leads == roomlinks.CLOSED else f"Leads to {leads}"))
+            m.show_exits(tiles, exits, states)
+        self.ask.setVisible(bool(rows))
+        self.ask.setText(f"<b>Exit {self.active + 1}</b> can lead to these rooms. Click a white number to link it."
+                         if rooms else f"No other room has a free exit for exit {self.active + 1}." if rows else "")
+
     def _picked(self, index, target):
+        self.active = index
+        for i, b in enumerate(self.numbers):
+            b.setChecked(i == index)
         if target != self.links.target(self.room, index):
             self.links.set(self.room, index, target, self.exits)
             self.refresh()

@@ -55,13 +55,14 @@ The bottom bar lists anything in the room that isn't drawn accurately. Until the
 
 ## Linking rooms
 
-![The Room links panel, with the exits numbered on the picture](images/room-links.png)
+![The Room links panel, with a small map of the room the chosen exit could lead to](images/room-links.png)
 
-The room has to be in your mod already. Each exit gets a number on the picture (yellow is linked, grey is closed) and a list of rooms with a free exit.
+The room has to be in your mod already. Each exit gets a number on the picture (yellow is linked, grey is closed).
 
-1. Pick where each exit leads. The other room is changed to match.
-2. **Save links** writes `world_<region>.txt` in your mod, then runs the mod's `make_map.py`, if it has one, to update the in-game map.
-3. Turn the mod off and on in Remix.
+1. Click an exit's number, on the picture or in the panel. The panel shows a small map of every room it could lead to.
+2. Click the white number of the pipe it should lead to, or pick from the list next to the exit. The other room is changed to match. Yellow is the exit it leads to now, and grey ones are taken.
+3. **Save links** writes `world_<region>.txt` in your mod, then runs the mod's `make_map.py`, if it has one, to update the in-game map.
+4. Turn the mod off and on in Remix.
 
 - If you add, move or remove a pipe in Rained, the links follow their pipes, and the panel shows what needs saving.
 - The number of exits in the world file must match the rendered room in your mod. The panel warns you when it doesn't: click **Send to mod**, then **Save links**.
@@ -71,7 +72,7 @@ The room has to be in your mod already. Each exit gets a number on the picture (
 
 - `plugin/live-preview.lua` is copied to Rained's `scripts/autoload` folder. While the window is open, it writes changed cells, the view position and level snapshots to `live/`. It never writes to your level files or marks them as saved. To remove the live link, delete that copy.
 - `undokeys.py` checks whether Rained's undo or redo shortcut is pressed, so the preview can follow an undo of light and effects, which Rained doesn't report to scripts. It checks only those keys, only while Rained is the window in front, and stores nothing.
-- `roomlinks.py` and `linkspanel.py` handle the links between rooms, and `roomsender.py` renders rooms for the mod.
+- `roomlinks.py`, `linkspanel.py` and `roommap.py` handle the links between rooms, and `roomsender.py` renders rooms for the mod.
 - `roomsettings.py` and `settingspanel.py` handle the game's room settings, `level.py` reads the level files, `renderer.py` and `kernels.py` draw the estimate, and `rained_visualiser.py` is the window.
 - The real render briefly puts `zz_rained_visualiser_tmp` files in Rained's `Data/Levels` folder, then deletes them.
 - `runscript.py` runs a mod's `make_map.py` for the `.exe`, which has no separate Python.

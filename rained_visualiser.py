@@ -37,7 +37,7 @@ if FROZEN:
     os.environ.setdefault("NUMBA_CACHE_DIR", os.path.join(HERE, "cache"))
 VENV_PYTHON = os.path.join(HERE, ".venv", "Scripts", "python.exe")
 try:
-    from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer
+    from PyQt6.QtCore import QPointF, Qt, QTimer
     from PyQt6.QtGui import QColor, QImage, QPainter
     from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
                                  QMainWindow, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget)
@@ -49,6 +49,7 @@ except ImportError:
     sys.exit(subprocess.call([VENV_PYTHON, os.path.abspath(__file__)] + sys.argv[1:]))
 
 from linkspanel import LinksPanel, MapMaker  # noqa: E402  (needs Qt)
+from roommap import draw_spot  # noqa: E402
 from settingspanel import SettingsPanel  # noqa: E402
 from undokeys import UndoKeys  # noqa: E402
 
@@ -527,15 +528,16 @@ class Canvas(QWidget):
     """Shows the picture. Drag to move, scroll to zoom."""
     FOLLOW, CAMERA, FREE = range(3)
 
-    def __init__(self, rained_dir, on_moved, on_free):
+    def __init__(self, rained_dir, on_moved, on_free, on_badge):
         super().__init__()
         self.setMinimumSize(320, 180)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
-        self.on_moved, self.on_free = on_moved, on_free
+        self.on_moved, self.on_free, self.on_badge = on_moved, on_free, on_badge
+        self.setMouseTracking(True)
         self.editor_size = editor_canvas_size(rained_dir)
         self.mode = self.FOLLOW
         self.info = self.real = self.editor = self.free = self.drag = None
-        self.badges = []        # (room pixel x, y, text, has a link) for each numbered exit
+        self.badges = []        # (room pixel x, y, text, has a link, is chosen) for each numbered exit
 
     def set_mode(self, mode):
         if mode == self.FREE and self.mode != self.FREE:
@@ -590,13 +592,18 @@ class Canvas(QWidget):
         font = painter.font()
         font.setBold(True)
         painter.setFont(font)
-        for bx, by, text, linked in self.badges:
-            spot = QRectF(0, 0, 22, 22)
-            spot.moveCenter(QPointF((bx - x) * s, (by - y) * s))
-            painter.setPen(QColor(0, 0, 0))
-            painter.setBrush(QColor(255, 210, 60) if linked else QColor(190, 190, 190))
-            painter.drawEllipse(spot)
-            painter.drawText(spot, Qt.AlignmentFlag.AlignCenter, text)
+        for bx, by, text, linked, chosen in self.badges:
+            draw_spot(painter, QPointF((bx - x) * s, (by - y) * s), text,
+                      QColor(255, 210, 60) if linked else QColor(190, 190, 190), ring=chosen)
+
+    def _badge_at(self, place):
+        """The numbered exit under the mouse, or None."""
+        if not self.badges or not self.info:
+            return None
+        x, y, s = self.placement()
+        distance, i = min((math.hypot((b[0] - x) * s - place.x(), (b[1] - y) * s - place.y()), i)
+                          for i, b in enumerate(self.badges))
+        return i if distance <= 13 else None
 
     def _go_free(self):
         if self.mode != self.FREE:
@@ -604,13 +611,19 @@ class Canvas(QWidget):
             self.on_free()
 
     def mousePressEvent(self, e):
-        self.drag = e.position()
+        badge = self._badge_at(e.position())
+        if badge is None:
+            self.drag = e.position()
+        elif e.button() == Qt.MouseButton.LeftButton:
+            self.on_badge(badge)
 
     def mouseReleaseEvent(self, _):
         self.drag = None
 
     def mouseMoveEvent(self, e):
         if self.drag is None:
+            self.setCursor(Qt.CursorShape.ArrowCursor if self._badge_at(e.position()) is None
+                           else Qt.CursorShape.PointingHandCursor)
             return
         self._go_free()
         d, self.drag = e.position() - self.drag, e.position()
@@ -683,7 +696,7 @@ class Window(QMainWindow):
         self.status = QLabel()
         self.status.setMinimumWidth(50)
         self.canvas = Canvas(settings["rained_dir"], lambda c: setattr(self.worker, "centre", c),
-                             lambda: self.mode.setCurrentIndex(Canvas.FREE))
+                             lambda: self.mode.setCurrentIndex(Canvas.FREE), lambda i: self.links_panel.choose(i))
 
         rows = []
         for widgets in ((self.mode, self.palette_box, self.panel_button, self.save_button),
@@ -854,6 +867,7 @@ class Window(QMainWindow):
                 self.links[key] = roomlinks.RoomLinks(room.game_dir, *key)
             links = self.links[key]
             links.refresh()
+            links.saw(level.name, exits, roomlinks.level_map(level))
             links.fit(level.name, exits)
         self.links_panel.show_room(links, level.name, exits)
         self._links_changed()
@@ -866,7 +880,7 @@ class Window(QMainWindow):
             for i, e in enumerate(p.exits):
                 x, y = e.spot
                 badges.append(((x + left) * 20 + 10, (y + top) * 20 + 10, str(i + 1),
-                               bool(p.links and p.links.target(p.room, i))))
+                               bool(p.links and p.links.target(p.room, i)), bool(p.links) and i == p.active))
         if badges != self.canvas.badges:
             self.canvas.badges = badges
             self.canvas.update()
