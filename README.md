@@ -75,6 +75,7 @@ The room has to be in your mod already. Each exit gets a number on the picture (
 - `roomlinks.py`, `linkspanel.py` and `roommap.py` handle the links between rooms, and `roomsender.py` renders rooms for the mod.
 - `roomsettings.py` and `settingspanel.py` handle the game's room settings, `level.py` reads the level files, `renderer.py` and `kernels.py` draw the estimate, and `rained_visualiser.py` is the window.
 - The real render briefly puts `zz_rained_visualiser_tmp` files in Rained's `Data/Levels` folder, then deletes them.
+- The `.exe` keeps its prepared drawing code in `%LOCALAPPDATA%\numba`. It is safe to delete: the next start is just slower.
 - `runscript.py` runs a mod's `make_map.py` for the `.exe`, which has no separate Python.
 
 ## Running from source

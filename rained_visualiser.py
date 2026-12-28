@@ -34,7 +34,9 @@ PROGRAM = os.path.dirname(os.path.abspath(__file__))
 FROZEN = getattr(sys, "frozen", False)          # running as the downloaded .exe
 HERE = os.path.dirname(sys.executable) if FROZEN else PROGRAM       # settings and the live link's files go here
 if FROZEN:
-    os.environ.setdefault("NUMBA_CACHE_DIR", os.path.join(HERE, "cache"))
+    # numba keeps the compiled drawing code per working folder, so always use the same one
+    sys.argv[1:] = [os.path.abspath(a) for a in sys.argv[1:]]
+    os.chdir(HERE)
 VENV_PYTHON = os.path.join(HERE, ".venv", "Scripts", "python.exe")
 try:
     from PyQt6.QtCore import QPointF, Qt, QTimer
