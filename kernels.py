@@ -483,8 +483,11 @@ def compose(px, dc, out, left, top, camx, camy, corners, lut, sky):
 
 
 @njit(cache=True, nogil=True, parallel=True)
-def show(out, back, bl, bt, real, rl, rt, use_real, x0, y0, s, clip, water_y, water_r):
-    """Scale the picture into the window. out is [h, w, 3]; x0, y0 is the room pixel in the window's corner."""
+def show(out, back, bl, bt, real, rl, rt, use_real, x0, y0, s, clip, water_y, water_r, in_front):
+    """Scale the picture into the window. out is [h, w, 3]; x0, y0 is the room pixel in the window's corner.
+
+    in_front: the water covers everything, instead of leaving the front faces dry (see shade).
+    """
     h, w = out.shape[0], out.shape[1]
     n = 1 if abs(s - np.round(s)) < 0.01 else 2         # average 2x2 samples unless the scale is a whole number
     for j in prange(h):
@@ -501,8 +504,8 @@ def show(out, back, bl, bt, real, rl, rt, use_real, x0, y0, s, clip, water_y, wa
                         elif 0 <= x - bl < back.shape[1] and 0 <= y - bt < back.shape[0]:
                             c = int(back[y - bt, x - bl])
                     cr, cg, cb = (c >> 16) & 255, (c >> 8) & 255, c & 255
-                    if y >= water_y and 0 <= x < water_r:
-                        cr, cg, cb = (cr * 7 + 40 * 3) // 10, (cg * 7 + 90 * 3) // 10, (cb * 7 + 130 * 3) // 10
+                    if c >> 24 and y >= water_y and 0 <= x < water_r and (in_front or c >> 24 != 0x7f):
+                        cr, cg, cb = (cr * 5 + 8 * 5) // 10, (cg * 5 + 34 * 5) // 10, (cb * 5 + 64 * 5) // 10
                     r += cr
                     g += cg
                     b += cb
@@ -527,6 +530,7 @@ def shade(codes, out, ox, oy, pal, decals, noise, light, grime, darkness, bright
 
     codes: red | green << 8 | blue << 16 of the rendered room. ox, oy: its corner relative to the camera.
     pal: [row from the top, column, rgb], 0 to 1. noise: rows from the bottom.
+    out: 0xffRRGGBB, or 0x7fRRGGBB for the front faces, which is all the game puts in front of water that is behind.
     """
     h, w = codes.shape
     cos, sin, k = np.cos(hue), np.sin(hue), 0.57735
@@ -538,6 +542,7 @@ def shade(codes, out, ox, oy, pal, decals, noise, light, grime, darkness, bright
         c = np.zeros(3)
         for i in range(w):
             code = codes[j, i]
+            mark = 0xff000000
             red, green, blue = int(code & 255), int((code >> 8) & 255), int((code >> 16) & 255)
             if red == 255 and green == 255 and blue == 255:
                 for n in range(3):
@@ -556,6 +561,8 @@ def shade(codes, out, ox, oy, pal, decals, noise, light, grime, darkness, bright
                     shadow = 0.0
                 kind = min(2, max(0, (red - 1) // 30))
                 red = max(0, red - 1) % 30
+                if red == 0:
+                    mark = 0x7f000000
                 if shadow == 0 and light < 0.875:
                     s = _noise(noise, u * 0.5 - 0.003 * (red + 1), 1 - v * 0.5 - 0.003 * (red + 1))
                     s = 0.5 + np.sin(((s - v) % 1.0) * turn) * 0.5
@@ -597,6 +604,6 @@ def shade(codes, out, ox, oy, pal, decals, noise, light, grime, darkness, bright
                 c[0] = r * cos + k * (b - g) * sin + dot + brightness
                 c[1] = g * cos + k * (r - b) * sin + dot + brightness
                 c[2] = b * cos + k * (g - r) * sin + dot + brightness
-            out[j, i] = np.uint32(0xff000000 | int(min(1.0, max(0.0, c[0])) * 255 + 0.001) << 16
+            out[j, i] = np.uint32(mark | int(min(1.0, max(0.0, c[0])) * 255 + 0.001) << 16
                                   | int(min(1.0, max(0.0, c[1])) * 255 + 0.001) << 8
                                   | int(min(1.0, max(0.0, c[2])) * 255 + 0.001))

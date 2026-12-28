@@ -146,6 +146,7 @@ class LevelReader:
         lv.camera_quads = [quads[i] if i < len(quads) else [[0, 0]] * 4 for i in range(len(lv.cameras))]
         water = self._line("water", lines[7], parse_lingo) if len(lines) > 7 and lines[7].startswith("[") else {}
         lv.water = int(water.get("waterlevel", -1))
+        lv.water_in_front = bool(water.get("waterinfront", 1))
         props = self._line("props", lines[8], parse_lingo) if len(lines) > 8 and lines[8].startswith("[") else {}
         # each is [depth, name, place in the list, corners, everything else]
         lv.props = [[*p[:4], {**p[4].get("settings", {}), **p[4]} if len(p) > 4 and isinstance(p[4], dict) else {}]

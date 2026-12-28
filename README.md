@@ -36,6 +36,8 @@ The bottom bar lists anything in the room that isn't drawn accurately. Until the
 - **Props:** all kinds are drawn, including ropes, decals and holes, and the random ones end up in the same places as in the real render. A picture with very many colours gets slightly rounded ones.
 - Random details of effects and tiles (slime drips, tile variations) land in different places from the real render.
 
+Water is a flat blue tint. With **Is Water In Front** off in Rained, the front faces of layer 1 stay dry, as in the game.
+
 ## What the settings panel previews
 
 ![The Room settings panel open beside a room, with two unsaved changes in bold](images/room-settings.png)

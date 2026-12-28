@@ -293,7 +293,7 @@ class Worker(threading.Thread):
         k.compose(px, k.NO_TONES, i32.copy(), 0, 0, 0.0, 0.0, np.zeros((4, 2)), np.zeros((30, 2, 16), np.uint32), np.uint32(0))
         k.shade(i32, i32.copy(), 0.0, 0.0, np.zeros((8, 32, 3)), np.zeros((256, 3)), np.zeros((64, 64)),
                 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0)
-        k.show(np.empty((2, 2, 3), np.uint8), i32, 0, 0, i32, 0, 0, False, 0.0, 0.0, 1.0, np.zeros(4), 0, 0)
+        k.show(np.empty((2, 2, 3), np.uint8), i32, 0, 0, i32, 0, 0, False, 0.0, 0.0, 1.0, np.zeros(4), 0, 0, True)
 
     def _image(self, path):
         if path not in self.pictures:
@@ -338,7 +338,8 @@ class Worker(threading.Thread):
         """Colour some room pixels in a picture whose corner is at left, top."""
         xs, ys = pixels[0] - left, pixels[1] - top
         ok = (xs >= 0) & (ys >= 0) & (xs < out.shape[1]) & (ys < out.shape[0])
-        out[ys[ok], xs[ok]] = colour
+        ys, xs = ys[ok], xs[ok]
+        out[ys, xs] = out[ys, xs] & 0xff000000 | colour & 0xffffff      # keeps the mark for the front faces
 
     def _camera(self):
         cams = self.level.cameras
@@ -531,7 +532,8 @@ class Worker(threading.Thread):
         corner = self.level.cameras[camera]
         if self.pipes:
             # Rained marks the pixels the game lights up
-            out[(raw[..., 1] >= 8) & (raw[..., 1] <= 10) & (raw[..., 2] == 0)] = pipe_colours[0]
+            lit = np.nonzero((raw[..., 1] >= 8) & (raw[..., 1] <= 10) & (raw[..., 2] == 0))
+            self._paint(out, 0, 0, lit[::-1], pipe_colours[0])
             self._paint(out, int(corner[0]), int(corner[1]), self.renderer.pipe_symbols(camera), pipe_colours[1])
         self.out.put(("real", {"pixels": out, "camera": corner,
                                 "version": self.version}))
@@ -597,7 +599,7 @@ class Canvas(QWidget):
         out = np.empty((h, w, 3), np.uint8)
         kernels.show(out, self.info["pixels"], self.info["left"], self.info["top"], shown["pixels"],
                      int(shown["camera"][0]), int(shown["camera"][1]), use_real, float(x), float(y), float(s * ratio),
-                     clip, int(water), lw * 20)
+                     clip, int(water), lw * 20, lv.water_in_front)
         image = QImage(out.data, w, h, w * 3, QImage.Format.Format_RGB888)
         image.setDevicePixelRatio(ratio)
         painter.drawImage(0, 0, image)
