@@ -51,12 +51,15 @@ except ImportError:
     sys.exit(subprocess.call([VENV_PYTHON, os.path.abspath(__file__)] + sys.argv[1:]))
 
 from linkspanel import LinksPanel, MapMaker  # noqa: E402  (needs Qt)
+from progress import TIMES, Progress, ProgressLine, render  # noqa: E402
 from roommap import draw_spot  # noqa: E402
+from senddialog import SendDialog  # noqa: E402
 from settingspanel import SettingsPanel  # noqa: E402
 from undokeys import UndoKeys  # noqa: E402
 
 LIVE = os.path.join(HERE, "live")
 SETTINGS = os.path.join(HERE, "settings.json")
+SENT = os.path.join(HERE, "sent.json")         # what was last sent to a mod, to tell which rooms have changed
 RENDER_NAME = "zz_rained_visualiser_tmp"       # name used for the real renders this window asks for
 CAMERA_W, CAMERA_H = 1400, 800
 LINK_VERSION = 2        # VERSION in plugin/live-preview.lua
@@ -65,7 +68,7 @@ SAVE_TIMEOUT = 5        # seconds a level's file may be missing before moving on
 
 DEFAULTS = {"rained_dir": "", "palette": 0, "real_render": True,
             "real_render_delay": 2.5, "on_top": False, "view": 0, "pipes": True, "game_dir": "", "panel": False,
-            "links_panel": False}
+            "links_panel": False, "render_times": TIMES}
 
 
 def load_settings():
@@ -161,6 +164,7 @@ class Worker(threading.Thread):
         self.pictures = {}              # small image files that have been read
         self.pipes = settings["pipes"]
         self.real_on = settings["real_render"]
+        self.real_progress = None       # of the real render that is running
         self.sending = False            # a room is being rendered for the mod, so leave the processor to that
         self.centre = None              # middle of the view, used to choose the camera
         self.live = False
@@ -169,6 +173,7 @@ class Worker(threading.Thread):
         self.seconds = 0
         self.version = 0
         self.level = self.source = None
+        self.level_path = None                      # where the level is saved, even while showing unsaved edits
         self.snap = None                # id of the snapshot the level came from
         self.delta_pos = 0
         self.file_path = self.file_time = None      # the saved file being shown, and its state when it was read
@@ -355,7 +360,7 @@ class Worker(threading.Thread):
             base = os.path.join(LIVE, "snap_" + parts[0])
             lv = self.reader.read(base + ".txt", base + ".png")
             lv.name = parts[1]
-            self.level, self.source = lv, base + ".txt"
+            self.level, self.source, self.level_path = lv, base + ".txt", parts[2]
             self.snap, self.delta_pos, self.live, changed = parts[0], 0, True, True
         if not self.live:
             return changed
@@ -428,7 +433,7 @@ class Worker(threading.Thread):
             self.file_time, self.file_seen = None, (None, 0)        # still locked: try again shortly
             raise
         lv.name = os.path.splitext(os.path.basename(path))[0]
-        self.level, self.source = lv, path
+        self.level, self.source, self.level_path = lv, path, path
         return True
 
     def _status(self, seconds=None):
@@ -482,18 +487,19 @@ class Worker(threading.Thread):
         rained = self.settings["rained_dir"]
         levels = os.path.join(self.data_dir, "Levels")
         try:
-            self.real_proc = subprocess.Popen(
-                [os.path.join(rained, "Rained.Console.exe"), "--no-autoloads", "--render", target], cwd=rained,
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
-            self.real_proc.wait()
+            progress = self.real_progress = Progress(self.settings["render_times"])
+            progress.start(1)
+            render([os.path.join(rained, "Rained.Console.exe"), "--no-autoloads", "--render", target], rained, progress,
+                   lambda process: setattr(self, "real_proc", process))
             with Image.open(os.path.join(levels, RENDER_NAME + "_1.png")) as im:
                 raw = np.array(im.convert("RGB"))
-            self.real_done = (want, raw)
+            self.real_done, self.settings["render_times"] = (want, raw), progress.times
             self._emit_real(want[1])
+            self.out.put(("rendered", None))
         except OSError:
             pass
         finally:
+            self.real_progress = None
             self._clean_levels()
 
     def _clean_levels(self):
@@ -683,7 +689,13 @@ class Window(QMainWindow):
         self.links_button.setCheckable(True)
         self.send_button = QPushButton("Send to mod")
         self.send_button.setToolTip("Render the room as it is in the editor now, and put it in your mod")
+        self.batch_button = QPushButton("Send changed")
+        self.batch_button.setToolTip("Choose several saved rooms to render and put in your mod")
         self.sender, self.send_wait, self.send_start = None, 0, 0
+        self.projects, self.projects_checked = roomsender.Projects(SENT), 0
+        self.batch, self.batch_total, self.batch_done, self.batch_failed = [], 0, [], {}
+        self.map_queue = []
+        self.line = ProgressLine()
         self.links = {}                             # (mod, region) -> its links, with unsaved changes
         self.links_version = None
         self.room, self.rooms = None, {}            # settings of the room being shown, and of every room seen so far
@@ -701,8 +713,8 @@ class Window(QMainWindow):
                              lambda: self.mode.setCurrentIndex(Canvas.FREE), lambda i: self.links_panel.choose(i))
 
         rows = []
-        for widgets in ((self.mode, self.palette_box, self.panel_button, self.save_button),
-                        (self.links_button, self.send_button, self.pipe_box, self.real_box, self.top_box)):
+        for widgets in ((self.mode, self.palette_box, self.panel_button, self.save_button, self.top_box),
+                        (self.links_button, self.send_button, self.batch_button, self.pipe_box, self.real_box)):
             row = QHBoxLayout()
             row.setContentsMargins(8, 4, 8, 0)
             row.setSpacing(12)
@@ -715,6 +727,7 @@ class Window(QMainWindow):
         box.setContentsMargins(0, 0, 0, 0)
         box.setSpacing(0)
         box.addWidget(self.canvas, 1)
+        box.addWidget(self.line)
         for row in rows:
             box.addLayout(row)
         box.addWidget(self.status)
@@ -751,6 +764,7 @@ class Window(QMainWindow):
         self.panel.save.connect(self._save_room)
         self.save_button.clicked.connect(self._save_room)
         self.send_button.clicked.connect(self._send)
+        self.batch_button.clicked.connect(self._send_batch)
         self.pipe_box.toggled.connect(self._pipes)
         self.top_box.toggled.connect(self._on_top)
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, settings["on_top"])
@@ -767,6 +781,9 @@ class Window(QMainWindow):
         """Pick up whatever the worker has produced."""
         self._check_undo()
         self._send_tick()
+        self._show_progress()
+        if time.time() - self.projects_checked > 3 and not self.sender:
+            self._count_changed()
         if time.time() - self.room_checked > 2:
             self.room_checked = time.time()
             if self.room and self.room.refresh():
@@ -798,6 +815,9 @@ class Window(QMainWindow):
                     self._show_links()
             elif kind == "sent":
                 self._sent(*value)
+            elif kind == "rendered":
+                if not self.sender:
+                    self.line.finish()
             elif kind == "real":
                 self.canvas.real = value
                 self.canvas.update()
@@ -944,6 +964,8 @@ class Window(QMainWindow):
                                                      f"in-game map:\n\n{text}")
         if self.links_button.isChecked():
             self._show_links()
+        if self.map_queue:
+            self._update_map(*self.map_queue.pop(0))
 
     def _new_room(self, name):
         """Start from the settings the room has in the game. Unsaved changes to other rooms are remembered."""
@@ -1021,9 +1043,9 @@ class Window(QMainWindow):
 
     # ---- sending the room to the mod ---------------------------------------------------------------------------------
 
-    def _send_folder(self, name):
-        """Where the room belongs, or None. Asks when it isn't in a mod yet."""
-        room, title, b = self.room, "Send to mod", QMessageBox.StandardButton
+    def _send_folder(self, name, room, agreed=False):
+        """Where the room belongs, or None. Asks when it isn't in a mod yet, unless the user has agreed to that."""
+        title, b = "Send to mod", QMessageBox.StandardButton
         game = self.settings["game_dir"]
         if not game:
             QMessageBox.information(self, title, "Rain World wasn't found. Click Save to room to choose its folder first.")
@@ -1061,27 +1083,43 @@ class Window(QMainWindow):
             if not ok:
                 return None
             mod = mods[names.index(choice)]
-        elif QMessageBox.question(self, title, f"{name} is new. Add it to {os.path.basename(mod)}?", b.Yes | b.No,
+        elif not agreed and QMessageBox.question(self, title, f"{name} is new. Add it to {os.path.basename(mod)}?", b.Yes | b.No,
                                   b.Yes) != b.Yes:
             return None
         return os.path.join(mod, "world", region + "-rooms")
 
     def _send(self):
         if self.sender:
+            self.batch.clear()
             self.sender.cancel()
         elif self.send_wait:
             self._send_over()
         elif self.canvas.info and self.room:
             name = self.canvas.info["level"].name
-            folder = self._send_folder(name)
+            folder = self._send_folder(name, self.room)
             if folder:
                 self.send_wait, self.send_what = time.time(), (name, folder)
 
     def _send_tick(self):
         if self.sender:
-            self.send_button.setText(f"Cancel sending ({time.time() - self.send_start:.0f} s)")
+            place = f" {self.batch_total - len(self.batch)}/{self.batch_total}" if self.batch_total else ""
+            self.send_button.setText(f"Cancel sending{place} ({time.time() - self.send_start:.0f} s)")
         elif self.send_wait:
             self._send_begin()
+
+    def _show_progress(self):
+        """Keep the green line up to date: a room being sent first, otherwise the real render."""
+        real = self.worker.real_progress
+        if self.sender:
+            part, what = self.sender.progress.part(), f"Rendering {self.sender.room} for your mod"
+            if self.batch_total:
+                part = (self.batch_total - len(self.batch) - 1 + part) / self.batch_total
+                what = f"Sending {self.batch_total} rooms"
+        elif real:
+            part, what = real.part(), "Real render"
+        else:
+            part, what = None, ""
+        self.line.show_part(part, what)
 
     def _send_begin(self):
         """Start once the latest edits have arrived as a full copy of the level."""
@@ -1102,21 +1140,121 @@ class Window(QMainWindow):
             else:
                 worker.sending = True
                 worker._stop_real()
+                self.batch_button.hide()
                 self.send_start = time.time()
                 mod = roomsettings.mod_name(self.settings["game_dir"], folder)
                 self.sender = roomsender.Sender(
                     self.settings["rained_dir"], worker.data_dir, target + ".txt", name, len(level.cameras), folder,
-                    os.path.join(HERE, "previous", mod, name), lambda *result: worker.out.put(("sent", result)))
+                    os.path.join(HERE, "previous", mod, name), lambda *result: worker.out.put(("sent", result)),
+                    times=self.settings["render_times"])
                 self.sender.start()
                 self._say(f"Rendering {name} for {mod}...")
                 return
         if time.time() - self.send_wait > 10:
             self._send_over(f"Not sent: {problem}. Try again.")
 
+    def _projects(self):
+        """The saved levels next to the one that is open."""
+        path, game = self.worker.level_path, self.settings["game_dir"]
+        self.projects_checked = time.time()
+        return self.projects.look(os.path.dirname(path), game) if path and game else []
+
+    def _count_changed(self):
+        n = sum(r.state == "changed" for r in self._projects())
+        self.batch_button.setText(f"Send changed ({n})" if n else "Send changed")
+
+    def _send_batch(self):
+        """Let the user pick from the saved levels, then send them one by one."""
+        title, rooms = "Send rooms to mod", self._projects()
+        if self.sender or self.send_wait:
+            return
+        if not rooms:
+            QMessageBox.information(self, title, "There are no saved rooms to send. This looks in the folder of the level "
+                                                 "that is open in Rained, for rooms named after a region, like su_fan1.")
+            return
+        dialog = SendDialog(self, rooms)
+        if dialog.exec() != SendDialog.DialogCode.Accepted:
+            return
+        self.batch, self.batch_done, self.batch_failed = [], [], {}
+        for project in dialog.chosen():
+            room = self.rooms.get(project.name) or roomsettings.RoomSettings(self.settings["game_dir"], project.name)
+            folder = self._send_folder(project.name, room, True)
+            if folder:
+                self.batch.append((project, folder))
+        self.batch_total = len(self.batch)
+        if self.batch:
+            self.worker.sending = True
+            self.worker._stop_real()
+            self.batch_button.hide()
+            self._send_next()
+
+    def _send_next(self):
+        project, folder = self.batch.pop(0)
+        target = os.path.join(LIVE, "send", roomsender.NAME) + ".txt"
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        mod = roomsettings.mod_name(self.settings["game_dir"], folder)
+        self.send_start = time.time()
+        self.sender = roomsender.Sender(
+            self.settings["rained_dir"], self.worker.data_dir, target, project.name, None, folder,
+            os.path.join(HERE, "previous", mod, project.name), lambda *result: self.worker.out.put(("sent", result)),
+            project.path, self.settings["render_times"])
+        self.sender.start()
+        self._say(f"Rendering {project.name} for {mod}...")
+
+    def _batch_sent(self, problem):
+        """One of several rooms is in the mod, or failed. Go on with the next, or sum up."""
+        name, folder = self.sender.room, self.sender.folder
+        if not problem:
+            self.batch_done.append((name, folder))
+            if name in self.rooms:
+                self.rooms[name].reload()
+        elif problem != "Cancelled":
+            self.batch_failed[name] = problem
+        if self.batch:
+            self._send_next()
+            return
+        done, failed, total = self.batch_done, self.batch_failed, self.batch_total
+        self.batch_total = 0
+        names = ", ".join(n for n, _ in done)
+        first = f"Sent {names}. " if done else ""
+        if len(done) + len(failed) < total:
+            first = f"Cancelled. {first or 'Nothing in the mod was changed. '}"
+        self._send_over(first + "Load the rooms again in the game to see them." if done else first or "Not sent.")
+        notes = [f"{n} wasn't sent, and the copy in your mod is as it was. {p}" for n, p in failed.items()]
+        self.map_queue = []
+        for folder in dict.fromkeys(f for _, f in done):
+            region = os.path.basename(folder).lower()
+            if not region.endswith("-rooms"):
+                continue
+            key = roomsettings.mod_name(self.settings["game_dir"], folder), region[:-len("-rooms")]
+            if key not in self.links:
+                self.links[key] = roomlinks.RoomLinks(self.settings["game_dir"], *key)
+            links = self.links[key]
+            links.refresh()
+            loose = [n for n, f in done if f == folder and not any(
+                e != roomlinks.CLOSED for e in links.links.get(n.upper(), [])) and links.exits_in_file(n)]
+            notes += [f"{n} isn't linked to any room yet. Open it in Rained, then use Room links." for n in loose]
+            problems = links.problems()
+            notes += problems
+            if links.changes():
+                notes.append("There are unsaved links. Click Save links in Room links.")
+            elif not problems and links.map_script():
+                self.map_queue.append((links, first))
+        if self.canvas.info and self.room:
+            self._room_changed()
+            self._show_links()
+        if self.map_queue:
+            self._update_map(*self.map_queue.pop(0))
+        if notes:
+            QMessageBox.warning(self, "Send rooms to mod", (first + "\n\n" if first else "") + "\n".join(
+                "- " + n for n in notes))
+
     def _send_over(self, text="Cancelled. Nothing in the mod was changed."):
         self.sender, self.send_wait, self.worker.sending = None, 0, False
         self.worker.real_done = None
         self.send_button.setText("Send to mod")
+        self.batch_button.show()
+        self._count_changed()
         self._say(text)
 
     def _sent(self, problem, exits):
@@ -1124,6 +1262,17 @@ class Window(QMainWindow):
         if not self.sender:
             return
         name, folder = self.sender.room, self.sender.folder
+        if not problem:
+            self.settings["render_times"] = self.sender.progress.times
+            if not self.batch:
+                self.line.finish()
+            try:
+                self.projects.remember(folder, name, self.sender.mark)
+            except OSError:
+                pass                # then it goes by the time it was saved
+        if self.batch_total:
+            self._batch_sent(problem)
+            return
         if problem:
             self._send_over()
             if problem != "Cancelled":
@@ -1188,6 +1337,7 @@ class Window(QMainWindow):
             if answer == b.Cancel or answer == b.Save and not all([self._save_links(k) for k in unsaved]):
                 e.ignore()
                 return
+        self.batch.clear()
         if self.sender:
             self.sender.cancel()
             self.sender.join(5)

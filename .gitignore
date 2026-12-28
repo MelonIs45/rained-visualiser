@@ -7,4 +7,5 @@ build/
 dist/
 *.spec
 settings.json
+sent.json
 HANDOFF.md

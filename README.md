@@ -19,9 +19,10 @@ Keep both open. The bottom bar says `live` when unsaved edits are coming through
 - **Room settings** opens a panel with the settings the game reads for the room. Changes show in the picture but aren't saved. Bold means unsaved, and `↺` goes back to the default, which usually comes from the region's template.
 - **Save to room** writes the changes to the room's settings file in your mod (`<room>_settings.txt`). Every other line stays as it was. To see it in the game, load the room again.
 - **Room links** opens a panel for choosing where each exit leads. See below.
-- **Send to mod** renders the room and puts it in your mod. See below.
+- **Send to mod** renders the room and puts it in your mod. **Send changed** does that for several rooms at once. See below.
 - **Pipe lines** shows the route of every pipe and the symbol in its entrance: an arrow for a pipe within the room, three bars for a room exit. Dens have no symbol, as in the game. The lines are always lit here; in the game they are dark until a pulse or a creature runs along them.
 - **Real render when idle** runs Rained's own renderer in the background once you pause, then swaps the result in. It takes about 20 seconds and is cancelled if you edit again.
+- The **green line** under the picture shows how far a render is. Rained only reports when each camera is done, so in between it is an estimate from your earlier renders.
 
 To look at one file without the live link, drop a level's `.txt` onto the program, or run it with the path: `"Rained visualiser.exe" path\to\room.txt`
 
@@ -53,6 +54,13 @@ The bottom bar lists anything in the room that isn't drawn accurately. Until the
 - The version it replaced is kept in the `previous` folder next to the program. Only the last one is kept.
 - It doesn't save your Rained project, so still save that yourself.
 
+**Send changed** does this for several rooms, one after another. It lists the rooms in the same folder as the level that is open, with the ones you've changed since they were last sent already ticked. The number on the button is how many there are.
+
+- It uses the levels as they were last saved, so save in Rained first. You can keep editing while it works.
+- Rooms that aren't in a mod yet are listed too, but not ticked.
+- At the end it updates the in-game map once, and lists any links that need another look.
+- If you cancel, the rooms that were already done stay in your mod.
+
 ## Linking rooms
 
 ![The Room links panel, with a small map of the room the chosen exit could lead to](images/room-links.png)
@@ -72,7 +80,7 @@ The room has to be in your mod already. Each exit gets a number on the picture (
 
 - `plugin/live-preview.lua` is copied to Rained's `scripts/autoload` folder. While the window is open, it writes changed cells, the view position and level snapshots to `live/`. It never writes to your level files or marks them as saved. To remove the live link, delete that copy.
 - `undokeys.py` checks whether Rained's undo or redo shortcut is pressed, so the preview can follow an undo of light and effects, which Rained doesn't report to scripts. It checks only those keys, only while Rained is the window in front, and stores nothing.
-- `roomlinks.py`, `linkspanel.py` and `roommap.py` handle the links between rooms, and `roomsender.py` renders rooms for the mod.
+- `roomlinks.py`, `linkspanel.py` and `roommap.py` handle the links between rooms, `roomsender.py` and `senddialog.py` render rooms for the mod, and `progress.py` is the green line. `sent.json` notes what was last sent, to tell which rooms have changed.
 - `roomsettings.py` and `settingspanel.py` handle the game's room settings, `level.py` reads the level files, `renderer.py` and `kernels.py` draw the estimate, and `rained_visualiser.py` is the window.
 - The real render briefly puts `zz_rained_visualiser_tmp` files in Rained's `Data/Levels` folder, then deletes them.
 - The `.exe` keeps its prepared drawing code in `%LOCALAPPDATA%\numba`. It is safe to delete: the next start is just slower.
