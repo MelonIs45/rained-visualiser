@@ -9,7 +9,7 @@ A window that shows roughly what the Rain World room you're editing in [Rained](
 You need Windows and Rained. It was made with Rained 2.5.1. Rain World itself is only needed for the room settings, the links and sending rooms to a mod.
 
 1. Download the zip from [Releases](https://github.com/MelonIs45/rained-visualiser/releases/latest), unzip it anywhere you can write to, and run `Rained visualiser.exe`. Windows may warn you that it doesn't know the program, because it isn't signed. You can also [run it from source](#running-from-source).
-2. The first time only: choose the folder that contains `Rained.exe`. The first picture can take a minute or two, while the drawing code is prepared. After that it starts quickly.
+2. The first time only: choose the folder that contains `Rained.exe`. The first picture can take a few minutes, while the drawing code is prepared. After that it starts quickly.
 3. The first time only: in Rained, click **Tools > Reload Scripts**, so it loads the live link. Do the same if the bottom bar says Rained has an old script.
 
 Keep both open. The bottom bar says `live` when unsaved edits are coming through. Without the live link it shows the last level you opened, and refreshes when you save.
@@ -31,15 +31,18 @@ To look at one file without the live link, drop a level's `.txt` onto the progra
 
 The bottom bar lists anything in the room that isn't drawn accurately. Until the real render arrives:
 
-- **Effects:** only Slime, DarkSlime and BlackGoo are drawn. Plants, rust, erosion and so on are missing.
-- **Slime:** the drips land in different places from the real render.
+- **The rainbow sheen** along edges (grime) is missing.
+- **Effects that wear things down or drip**, such as Slime, Rust and Erode, are drawn roughly while you edit. A second after you stop, the preview draws the room again and they land in the same places as in the real render. In large rooms with many effects that takes a few seconds.
+- **Black goo:** the ragged edge has a slightly different shape. Around open air it's the same.
+- **Wires, chains and other effects that hang between screens** are drawn as if one camera sees the whole room. A real render can draw them a little differently for each camera.
+- **Your own effects** from `Effects/Init.txt` are drawn too, but that hasn't been tested yet.
 - **Larger Sign tiles:** the small specks in their glow are missing.
 - **Moss Hang and Fez Tree props:** the shape is right, but single strands and leaves differ.
 - **Your own materials:** `#texture`, `#block`, `#slope` and `#floor` are drawn; `#trash`, `#pipelike`, `#densePipelike`, `#autofit` and `#pattern` aren't.
 - **Pictures with very many colours** get slightly rounded ones.
 - **Pieces that overlap**, such as dirt or trash, can be stacked in a different order after you edit the room. Reopening the room puts them in the render's order.
 
-Everything else is drawn the way the renderer does it: all of Rained's materials, tiles and props, with the random parts in the same places as in the real render.
+Everything else is drawn the way the renderer does it: all of Rained's materials, tiles, props and effects, with the random parts in the same places as in the real render.
 
 Water is a flat blue tint. With **Is Water In Front** off in Rained, the front faces of layer 1 stay dry, as in the game.
 
@@ -48,7 +51,7 @@ Water is a flat blue tint. With **Is Water In Front** off in Rained, the front f
 ![The Room settings panel open beside a room, with two unsaved changes in bold](images/room-settings.png)
 
 - **In the picture:** palette, fade palette, clouds, darkness, brightness, contrast, desaturation and hue. Clouds are one frozen moment; in the game they move.
-- **Only once the real render has arrived:** grime, and the effect colours on plants and other effects. Tiles and materials show theirs right away.
+- **Only once the real render has arrived:** grime. Effect colours show right away.
 - **Not shown:** rain, water, sound, random items and smooth terrain. You can still change and save them.
 - Effects, placed objects, sounds and triggers are for the game's dev tools. Some effects change how the room looks, and the preview doesn't show those.
 
@@ -101,7 +104,8 @@ The room has to be in your mod already. Each exit gets a number on the picture (
 - `plugin/live-preview.lua` is copied to Rained's `scripts/autoload` folder. While the window is open, it writes changed cells, the view position and level snapshots to `live/`. It never writes to your level files or marks them as saved. To remove the live link, delete that copy.
 - `undokeys.py` checks whether Rained's undo or redo shortcut is pressed, so the preview can follow an undo of light and effects, which Rained doesn't report to scripts. It checks only those keys, only while Rained is the window in front, and stores nothing.
 - `roomlinks.py`, `linkspanel.py` and `roommap.py` handle the links between rooms, `regionmap.py` is the region map, `roomsender.py` and `senddialog.py` render rooms for the mod, and `progress.py` is the green line. `sent.json` notes what was last sent, to tell which rooms have changed.
-- `roomsettings.py` and `settingspanel.py` handle the game's room settings, `level.py` reads the level files, `renderer.py`, `propdraw.py` and `kernels.py` draw the estimate, and `rained_visualiser.py` is the window.
+- `roomsettings.py` and `settingspanel.py` handle the game's room settings, `level.py` reads the level files, `renderer.py`, `materials.py`, `propdraw.py`, `effects.py`, `erosion.py` and `kernels.py` draw the estimate, and `rained_visualiser.py` is the window.
+- `effect_scripts.py` holds the renderer's own scripts for plants, wires and other growths. `tools/translate_effects.py` turned them into Python, and `lingo.py` gives them what they expect from the renderer.
 - The real render briefly puts `zz_rained_visualiser_tmp` files in Rained's `Data/Levels` folder, then deletes them.
 - The `.exe` keeps its prepared drawing code in `%LOCALAPPDATA%\numba`. It is safe to delete: the next start is just slower.
 - `runscript.py` runs a mod's `make_map.py` for the `.exe`, which has no separate Python.
@@ -120,5 +124,7 @@ Then double-click `Rained visualiser.bat`. `build.bat` makes the `.exe`.
 ## Licence
 
 [GPL-3.0](LICENSE). The download includes [PyQt6](https://www.riverbankcomputing.com/software/pyqt/) and Qt, NumPy, Numba and Pillow, which have their own licences.
+
+`effect_scripts.py` was made from the scripts of the Rain World community editor, as they are in [Drizzle](https://github.com/pkhead/Drizzle), which has the [MIT licence](LICENSE-Drizzle.txt).
 
 This is a fan-made tool. It isn't connected to Videocult or to Rained, and contains no files from the game.

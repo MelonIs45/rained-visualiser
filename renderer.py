@@ -5,8 +5,11 @@ import os
 import numpy as np
 from PIL import Image
 
+import erosion
 import kernels as K
+import lingo
 from level import Level, parse_lingo, read_init, read_tiles
+from effects import EffectDrawer, together
 from materials import CERAMIC, ORDER, SPREAD, TILED, MaterialDrawer, paint_order, place, write_signs
 from propdraw import BUILT_IN, EDGES, PropDrawer, Random, box, direction, lerp, reach, towards, turned, whole
 
@@ -23,9 +26,11 @@ TAG_REACH = {"big wheel": 7, "sawblades": 7, "harvester": 8, "randomcords": 6, "
              "big sign b": 2, "big western sign": 2, "big western sign b": 2, "big western sign tilted": 2,
              "big western sign tilted b": 2, "lumiaireh": 2, "lumiairev": 2, "station lamp": 2}
 HARVESTER_EYES = {"Harvester A": (37, -85, "HarvesterAEye", 0), "Harvester B": (75, -126, "HarvesterBEye", 10)}
+GOO = ("BlackGoo", "Super BlackGoo")
+ON_MATERIALS = ("Ceramic Chaos", "Stained Glass Properties", "Pattern Depth", "Pattern Chaos")      # materials use these themselves
+NOT_PICTURES = {*GOO, *ON_MATERIALS, *erosion.KINDS}
 LAYERS = {"1": (0, 10), "2": (10, 20), "3": (20, 30), "1:st and 2:nd": (0, 20), "2:nd and 3:rd": (10, 30)}
 SLOPE_SIDES = {2: ((-1, 0), (0, 1)), 3: ((0, 1), (1, 0)), 4: ((-1, 0), (0, -1)), 5: ((0, -1), (1, 0))}
-SLIMES = {"Slime": 1, "SlimeX3": 1, "Fat Slime": 1}
 HOLE_SHAPES = ["0101", "1010", "1111", "1100", "0110", "0011", "1001", "1110", "0111", "1011", "1101", "0000"]
 BLANK = -1
 
@@ -84,6 +89,13 @@ class Assets:
         self.off, self.w, self.h = [], [], []
         self.arrays = self.signs = None
 
+    def read_effects(self):
+        """The effects that somebody has added themselves."""
+        try:
+            return read_init(os.path.join(self.data_dir, "Effects", "Init.txt"))
+        except OSError:
+            return {}
+
     def option(self, name):
         """One of the renderer's settings."""
         return name.lower() + " : true" in self.config
@@ -97,23 +109,20 @@ class Assets:
         return self.ids[key]
 
     @staticmethod
-    def _load(path, cast):
-        """A picture as RGBA. A render cuts off white borders, except of the pictures that come with the renderer."""
+    def _load(path):
+        """A picture as RGBA. A render cuts off white borders."""
         with Image.open(path) as im:
             a = np.array(im.convert("RGBA"))
-        if not cast:
-            full = (a[..., :3] != 255).any(-1)
-            ys, xs = np.flatnonzero(full.any(1)), np.flatnonzero(full.any(0))
-            if len(ys):
-                a = a[ys[0]:ys[-1] + 1, xs[0]:xs[-1] + 1]
-        return a
+        full = (a[..., :3] != 255).any(-1)
+        ys, xs = np.flatnonzero(full.any(1)), np.flatnonzero(full.any(0))
+        return a[ys[0]:ys[-1] + 1, xs[0]:xs[-1] + 1] if len(ys) else a
 
     def raw(self, name, folder):
         """The colours of a picture. See-through pixels count too, as they do in a render."""
         key = (folder, name.lower())
         if key not in self.raws:
             cast = self.cast.get(key[1])
-            self.raws[key] = self._load(cast or os.path.join(self.data_dir, folder, name + ".png"), cast)[..., :3].copy()
+            self.raws[key] = self._load(cast or os.path.join(self.data_dir, folder, name + ".png"))[..., :3].copy()
         return self.raws[key]
 
     def tone(self, rgb):
@@ -168,6 +177,16 @@ class Assets:
                 self.ids[key] = BLANK
         return self.ids[key]
 
+    def darkness(self, name, folder="Graphics"):
+        """Atlas id of how dark a picture is, from 0 for white to 255."""
+        key = ("darkness", folder, name.lower())
+        if key not in self.ids:
+            try:
+                self.ids[key] = self._store(255 - self.raw(name, folder)[..., 2])
+            except OSError:
+                self.ids[key] = BLANK
+        return self.ids[key]
+
     def trash_props(self, mega):
         """The props that large trash or mega trash is made of, some of them twice: (name, size, its entry, picture folder)."""
         key = ("trash", mega)
@@ -205,7 +224,7 @@ class Assets:
                 "repeatl": [20] if rock else t.get("repeatl") or [10], "vars": t.get("rnd", 1), "tags": tags}
 
     def _add(self, path, cast):
-        a = self._load(path, cast)
+        a = self._load(path)
         r, g, b = (a[..., i].astype(np.int32) for i in range(3))        # see-through pixels count too
         code = np.full(r.shape, 2, np.uint8)        # what a render makes of any colour it doesn't know
         packed = (r << 16) | (g << 8) | b
@@ -250,7 +269,10 @@ def warm_up(assets):
     for i, name in enumerate(names):
         lv.geo[i * 3:i * 3 + 2, 1:3, 0], lv.material[i * 3:i * 3 + 2, 1:3, 0] = 1, lv.name_id(name)
     lv.default_material, lv.seed, lv.cameras, lv.camera_quads = "Concrete", 1, [(0.0, 0.0)], [[(0, 0)] * 4]
-    lv.props, lv.effects, lv.chains = [], [], {}
+    full = np.full(shape[:2], 50.0, np.float32)
+    lv.effects = [{"name": name, "matrix": full, "options": {"Color": "Color1", "Effect Color": "EffectColor1", "Seed": 1}}
+                  for name in ("Slime", "DarkSlime", "BlackGoo", "Clovers", "Grass", "Wires")]
+    lv.props, lv.chains = [], {}
     lv.sunlight, lv.light_angle, lv.flatness, lv.light_image = False, 0, 1, np.zeros((320, 320), np.uint8)
     Renderer(assets).update(lv)
 
@@ -303,8 +325,8 @@ class Jobs:
     def finish(self):
         self.flush()
         for rows, name in ((self.paint, "dc"), (self.glow, "fx")):
-            if rows:
-                K.stretch(self.r.need(name), np.array(rows, np.float64), *self.r.assets.lookup(), *self.clip)
+            for sheet in (name, "fb") if rows and name == "fx" and self.r.fb is not None else (name,) if rows else ():
+                K.stretch(self.r.need(sheet), np.array(rows, np.float64), *self.r.assets.lookup(), *self.clip)
         self.paint, self.glow = [], []
 
 
@@ -327,15 +349,22 @@ class NoJobs:
         pass
 
 
+class GiveUp(Exception):
+    """There is a new change to draw first."""
+
+
 class Renderer:
     def __init__(self, assets):
         self.assets = assets
         self.px = self.goo = None
-        self.dc = self.fx = None        # colours painted on by decals, and how strong effect colours are
+        self.dc = self.fx = self.fb = None        # colours painted on by decals, and how strong effect colours are
         self.materials = MaterialDrawer(assets)
+        self.effects = EffectDrawer(assets, self._sheets)
         self.placed = {}        # the tiles that some materials are made of, by layer and material
         self.cut = None         # which cells have no sides on box tiles
-        self.level = None
+        self.level = self.solid = None
+        self.give_up = None     # see refine
+        self.rough = False      # does the room have to be drawn as a whole again to be right?
         self.missing = set()
 
     # ---- what changed ----------------------------------------------------------------------------------------
@@ -344,15 +373,22 @@ class Renderer:
         """Redraw whatever differs from the last level. Returns the redrawn cell area, or None if nothing changed."""
         old, (w, h) = self.level, lv.size
         area, before, self.cut = None, self.cut, self._cut_sides(lv)
-        if old is None or old.size != lv.size or old.seed != lv.seed or old.default_material != lv.default_material:
+        solid, self.solid = self.solid, self._solid(lv)
+        both = any(str(v).endswith("olor2") for e in lv.effects for v in e["options"].values())
+        if old is None or both and self.fb is None or old.size != lv.size or old.seed != lv.seed or old.default_material != lv.default_material:
             self.px = np.zeros((h * 20, w * 20, 33), np.uint8)
             self.goo = np.zeros((h * 20, w * 20), np.uint8)
-            self.dc = self.fx = None
+            self.dc = self.fx = self.fb = None
+            if both:        # what glows in any effect colour has to go on both, so this can't wait until an effect needs it
+                self.need("fb")
             self._place(lv)
             self._put_in_order(lv)
+            self.effects.begin(lv, self.solid, None, NOT_PICTURES)
             area = (0, 0, w, h)
         else:
             boxes = self._changes(old, lv)
+            changed = ((old.geo != lv.geo) | (old.objects != lv.objects) | (solid != self.solid)).any(axis=2)
+            boxes += self.effects.begin(lv, self.solid, changed, NOT_PICTURES)
             if any((a != b).any() for a, b in zip(before, self.cut)):
                 boxes += self._changed_sides(lv, before)
             if self._signs_seed(old) != self._signs_seed(lv):
@@ -365,15 +401,49 @@ class Renderer:
             or old.flatness != lv.flatness or not np.array_equal(old.light_image, lv.light_image)
         self.level = lv
         if area:
-            self._draw(lv, area)
+            area = self._draw(lv, area)
+        self.effects.done()
         if relight:
-            if lv.sunlight:
-                rad = -2 * math.pi * (lv.light_angle + 90) / 360
-                reach = np.empty(lv.light_image.shape, np.int8)
-                K.light(self.px, lv.light_image, self.goo, reach, -math.cos(rad), math.sin(rad), lv.flatness)
-            else:
-                K.unlight(self.px)
+            self._light(lv)
         return area or ((0, 0, 0, 0) if relight else None)
+
+    def refine(self, give_up=None):
+        """Draw the whole room again if a change has only been drawn roughly. Returns whether that is done.
+
+        give_up: gets asked now and then whether there is something more important to do."""
+        if not self.rough:
+            return False
+        lv, names = self.level, ("px", "dc", "fx", "fb", "goo")
+        keep = {}
+        if lv.size[0] * lv.size[1] < 10000:         # not enough memory for two of a larger one, so then it has to be finished
+            keep, self.give_up = {name: getattr(self, name) for name in names}, give_up
+            for name, was in keep.items():
+                setattr(self, name, None if was is None else np.zeros_like(was))
+        try:
+            self.effects.begin(lv, self.solid, np.zeros(lv.size, bool), NOT_PICTURES)
+            self._draw(lv, (0, 0) + lv.size)
+            self._light(lv)
+        except GiveUp:
+            for name, was in keep.items():
+                setattr(self, name, was)
+            self.rough = True
+            return False
+        finally:
+            self.give_up = None
+        self.effects.done()
+        return True
+
+    def _busy(self):
+        if self.give_up and self.give_up():
+            raise GiveUp
+
+    def _light(self, lv):
+        if lv.sunlight:
+            rad = -2 * math.pi * (lv.light_angle + 90) / 360
+            reach = np.empty(lv.light_image.shape, np.int8)
+            K.light(self.px, lv.light_image, self.goo, reach, -math.cos(rad), math.sin(rad), lv.flatness)
+        else:
+            K.unlight(self.px)
 
     @staticmethod
     def _cut_sides(lv):
@@ -511,14 +581,53 @@ class Renderer:
                     if key not in other:
                         boxes.append(self._prop_box(p))
 
-        ea, eb = old.effects, lv.effects
-        if [(e["name"], e["options"]) for e in ea] != [(e["name"], e["options"]) for e in eb]:
-            boxes.append((0, 0) + lv.size)
-        else:
-            for p, q in zip(ea, eb):
-                if p["matrix"].shape == q["matrix"].shape and p["matrix"] is not q["matrix"]:
-                    cells(p["matrix"] != q["matrix"])
+        boxes += self._changed_effects(old, lv, cells)
         return boxes
+
+    def _changed_effects(self, old, lv, cells):
+        """What to redraw for effects that are different now. EffectDrawer adds to that where they draw outside their cells."""
+        if (old.effects or lv.effects) and lingo.offset(old.cameras[0]) != lingo.offset(lv.cameras[0]):
+            return [(0, 0) + lv.size]       # that changes how all of their pictures are rounded
+        before, after = ([(self.effects.key(e, now), e) for e, now in zip(v.effects, self.effects.options(v))] for v in (old, lv))
+        at, keys = -1, [k for k, _ in before]
+        gone = set(range(len(before)))
+        for key, e in after:
+            i = next((i for i in sorted(gone) if keys[i] == key), None)
+            if i is None:
+                if e["matrix"].any() and e["name"] in ON_MATERIALS or e["name"] in GOO:
+                    return [(0, 0) + lv.size]
+                cells(e["matrix"] > 0)
+                continue
+            if i < at:          # they are in another order
+                return [(0, 0) + lv.size]
+            at = i
+            gone.remove(i)
+            if before[i][1]["matrix"].shape == e["matrix"].shape:
+                cells(before[i][1]["matrix"] != e["matrix"])
+        for i in gone:
+            if before[i][1]["name"] in (*ON_MATERIALS, *GOO):
+                return [(0, 0) + lv.size]
+            cells(before[i][1]["matrix"] > 0)
+        return []
+
+    def _solid(self, lv):
+        """The cells that effects see as solid ground."""
+        out = (lv.geo == 1) & ((lv.objects & (1 << 11)) == 0)
+        names = [] if self.assets.option("Invisible material fix") else ["Invisible"]
+        if self.assets.option("Trash and Small pipes non solid"):
+            names += ["Small Pipes", "Trash"]
+        for name in names:
+            for l in range(3):
+                out[..., l] &= ~(self._kind(lv, l, name) & (lv.head[..., l] == 0))
+        for i in np.unique(lv.head):
+            t = self.assets.tiles.get(lv.tiles[i])
+            if t and "nonSolid" in (t.get("tags") or []):
+                (w, h), deep = t["sz"], 2 if isinstance(t.get("specs2"), list) else 1
+                for x, y, l in np.argwhere(lv.head == i).tolist():
+                    left, top = x - (w + 1) // 2 + 1, y - (h + 1) // 2 + 1
+                    part = np.s_[max(0, left):left + w, max(0, top):top + h, l:l + deep]
+                    out[part] &= (lv.material[part] >= 0) | (lv.head[part] > 0) & (lv.head[part] != i)
+        return out
 
     @staticmethod
     def _tile_box(t, x, y):
@@ -546,6 +655,40 @@ class Renderer:
             K.blit(self.px, np.array(jobs, np.int64), *self.assets.lookup(), *clip)
 
     def _draw(self, lv, area):
+        """Draw a part of the room. Returns the cells that were drawn, which can be more than those that had to be."""
+        w, h = lv.size
+        far = 3 if lv.effects else 0
+        eroded = np.zeros((w, h), bool)
+        for e in lv.effects:
+            if e["name"] in erosion.KINDS and e["matrix"].shape == (w, h):
+                eroded |= e["matrix"] > 0
+        while True:
+            # some effects change what is already there, so they also need that around the part that is drawn
+            outer = (max(0, area[0] - far), max(0, area[1] - far), min(w, area[2] + far), min(h, area[3] + far))
+            names = ("px", "dc", "fx", "fb", "goo")
+            part = np.s_[outer[1] * 20:outer[3] * 20, outer[0] * 20:outer[2] * 20]
+            keep = {} if outer == area else {n: None if getattr(self, n) is None else getattr(self, n)[part].copy() for n in names}
+            wanted = self._draw_part(lv, outer, area)
+            for name, was in keep.items():
+                now = getattr(self, name)
+                if now is None:
+                    continue
+                a, b, c, d = ((v - o) * 20 for v, o in zip(area, (*outer[:2], *outer[:2])))
+                if was is None:
+                    was = np.zeros_like(now[part])
+                was[b:d, a:c] = now[area[1] * 20:area[3] * 20, area[0] * 20:area[2] * 20]
+                now[part] = was
+            wanted = [box for box, inside in wanted if box and not (box[0] >= inside[0] and box[1] >= inside[1] and box[2] <= inside[2]
+                                                                    and box[3] <= inside[3])]
+            # what erosion does depends on everything before it in the room, so a part of it is never quite right anyway
+            self.rough = area != (0, 0, w, h) and bool(eroded[outer[0]:outer[2], outer[1]:outer[3]].any() or self.rough)
+            if not wanted or self.rough:
+                return area
+            area = together([area, *wanted])
+            area = self._with_whole_props(lv, (max(0, area[0] - 1), max(0, area[1] - 1), min(w, area[2] + 1), min(h, area[3] + 1)))
+
+    def _draw_part(self, lv, area, inner):
+        """Returns boxes that effects need to be right, and the ones they should be in."""
         w, h = lv.size
         ax0, ay0, ax1, ay1 = area
         clip = (ax0 * 20, ay0 * 20, ax1 * 20, ay1 * 20)
@@ -553,7 +696,7 @@ class Renderer:
         signs = self._signs_seed(lv)
         if signs is not None:
             self.assets.make_signs(signs)
-        for array in (self.px, self.dc, self.fx):
+        for array in (self.px, self.dc, self.fx, self.fb):
             if array is not None:
                 K.clear(array, *clip)
         x0, y0, x1, y1 = max(0, ax0 - 1), max(0, ay0 - 1), min(w, ax1 + 1), min(h, ay1 + 1)
@@ -629,6 +772,7 @@ class Renderer:
                     self._entrance(jobs, lv, int(x) + x0, int(y) + y0)
             jobs.finish()
             K.merge_front(self.px, l, *clip)
+            self._busy()
 
         rubble = []
         for x, y, l in np.argwhere((lv.objects[x0:x1, y0:y1] & (1 << 11)) > 0):
@@ -645,13 +789,15 @@ class Renderer:
         self._run(poles, clip)
 
         self._trash(lv, clip)
+        self._busy()
         self._props(lv, clip, 0)
-        self._effects(lv, area, clip)
+        wanted = self._effects(lv, area, inner, clip)
         self._props(lv, clip, 1)
 
         for x, y in np.argwhere(((lv.objects[x0:x1, y0:y1, 0] & 32) > 0) & (lv.geo[x0:x1, y0:y1, 0] == 1)):
             self._hole(holes, lv, int(x) + x0, int(y) + y0)
         self._run(holes, clip)
+        return wanted
 
     def _tile(self, jobs, lv, x, y, l, t, random=None):
         """random: where the random numbers have got to, which for a tile on its own only depends on where it is."""
@@ -1172,25 +1318,35 @@ class Renderer:
             return None, ""
         return self.assets.tile_prop(t), "Graphics"
 
-    def _effects(self, lv, area, clip):
-        w, h = lv.size
-        solid = ((lv.geo == 1) & ((lv.objects & (1 << 11)) == 0)).astype(np.float32)
+    def _effects(self, lv, area, inner, clip):
+        (w, h), solid, wanted = lv.size, self.solid.astype(np.int64), []
         self.goo[clip[1]:clip[3], clip[0]:clip[2]] = 0
-        for e in lv.effects:
+        options = self.effects.now
+        for i, e in enumerate(lv.effects):
+            self._busy()
             m = e["matrix"]
             if m.shape != (w, h):
                 continue
-            la, lb = LAYERS.get(e["options"].get("Layers"), (0, 30))
-            around = (max(0, area[0] - 1), max(0, area[1] - 3), min(w, area[2] + 1), min(h, area[3] + 1))
-            if e["name"] in SLIMES:
-                K.slime(self.px, m, solid, e["open"], e["repeats"] or 130.0, la, lb, lv.seed, *around, *clip)
-            elif e["name"] == "DarkSlime":
-                K.dark_slime(self.px, m, solid, la, lb, lv.seed, *around, *clip)
-            elif e["name"] in ("BlackGoo", "Super BlackGoo"):
-                K.black_goo(self.px, self.goo, m, 0, lv.seed, *clip)
-            elif m.any():
-                if e["name"] not in ("Ceramic Chaos", "Stained Glass Properties"):      # materials use these themselves
-                    self.missing.add(e["name"])
+            if e["name"] in erosion.KINDS:
+                around = tuple(max(0, min(v, limit)) for v, limit in zip((area[0] - 3, area[1] - 3, area[2] + 3, area[3] + 3), (w, h, w, h)))
+                letter = options[i]["gdLayer"] if e["name"] == "Clovers" else options[i]["gdIndLayer"]
+                if e["name"] in ("Clovers", "Colored Barnacles", "Sand") and letter in "AB":
+                    self.need("fx" if letter == "A" else "fb")
+                erosion.draw(self.px, *(K.NO_TONES if a is None else a for a in (self.dc, self.fx, self.fb)), e["name"], options[i],
+                             self.assets, solid, lv.geo > 0, m, lingo.offset(lv.cameras[0]), around, clip)
+            elif e["name"] in GOO:
+                around = (max(0, area[0] - 2), max(0, area[1] - 2), min(w, area[2] + 2), min(h, area[3] + 2))
+                holes = ((lv.objects[..., 0] & 0b110000) > 0) & (lv.geo[..., 1] == 1)
+                erosion.draw_goo(self.px, self.goo, e["name"], options[i], self.assets, m, holes, around, clip)
+            elif e["name"] not in ON_MATERIALS:
+                read, different = self.effects.draw(i, inner, area)
+                wanted += (read, area), (different, inner)
+        self.missing |= {e["name"] for e in lv.effects if e["name"] in self.effects.broken}
+        return wanted
+
+    def _sheets(self, used):
+        """What effects draw on: the room, painted colours, and how strong effect colours A and B are."""
+        return (self.px, *(self.need(name) if i in used else K.NO_TONES for i, name in enumerate(("dc", "fx", "fb"), 1)))
 
     # ---- pipe lines and symbols, which the game draws on top of the room ---------------------------------------------
 
@@ -1292,5 +1448,5 @@ class Renderer:
         for i, (deg, strength) in enumerate(lv.camera_quads[camera]):
             rad = -2 * math.pi * (deg + 90) / 360
             corners[i] = (-math.cos(rad) * strength, math.sin(rad) * strength)
-        K.compose(self.px, *(K.NO_TONES if a is None else a for a in (self.dc, self.fx)), out, left, top, cx, cy, corners, lut, np.uint32(sky))
+        K.compose(self.px, *(K.NO_TONES if a is None else a for a in (self.dc, self.fx, self.fx if self.fb is None else self.fb)), out, left, top, cx, cy, corners, *lingo.offset((cx, cy)), lut, np.uint32(sky))
         return out, left, top

@@ -162,6 +162,181 @@ def stretch(px, jobs, atlas, off, aw, ah, x0, y0, x1, y1):
 NO_TONES = np.zeros((1, 1, 1), np.uint8)
 
 
+# ---- effects ---------------------------------------------------------------------------------------------------------
+
+@njit(cache=True, nogil=True, inline="always")
+def _derive(n):
+    m = 0xffffffff
+    n &= m
+    s = n - (1 << 32) if n >> 31 else n
+    v = ((((n << 13) & m) ^ n) - (s >> 21)) & m
+    v = ((((v * v * 0x3d73 + 0xc0ae5) * v + 0xd208dd0d) & 0x7fffffff) + v) & m
+    s = v - (1 << 32) if v >> 31 else v
+    v = ((((v * 0x2000) & m) ^ v) - (s >> 21)) & m
+    return v - (1 << 32) if v >> 31 else v
+
+
+@njit(cache=True, nogil=True, inline="always")
+def _draw(s):
+    """The next of the renderer's random numbers, before it is cut down to a size. s: the seed, in an array of one."""
+    n = s[0] or 1
+    n = (n >> 1) ^ (0xA3000000 if n & 1 else 0)
+    s[0] = n
+    return _derive(n * 0x47)
+
+
+@njit(cache=True, nogil=True)
+def random_numbers(s, count):
+    out = np.empty(count, np.int64)
+    for i in range(count):
+        out[i] = _draw(s)
+    return out
+
+
+@njit(cache=True, nogil=True)
+def first_numbers(seeds, count):
+    """The first random numbers for each of many seeds, which become what they are after that."""
+    out, s = np.empty((len(seeds), count), np.int64), np.empty(1, np.int64)
+    for k in range(len(seeds)):
+        s[0] = seeds[k]
+        for i in range(count):
+            out[k, i] = _draw(s)
+        seeds[k] = s[0]
+    return out
+
+
+@njit(cache=True, nogil=True, inline="always")
+def _whole(v):
+    return int(np.floor(v + 0.5)) if v >= 0 else -int(np.floor(0.5 - v))
+
+
+@njit(cache=True, nogil=True, inline="always")
+def _shade(v):
+    """How strong an effect colour ends up. A render only keeps 32 shades of these."""
+    return int(255.5 - int((255 - v) * 31 / 255 + 0.5) * (255 / 31))
+
+
+@njit(cache=True, nogil=True, inline="always")
+def _put(px, dc, fa, fb, target, y, x, l, value, ink, colour, one, two):
+    """One pixel of a picture. ink: 0 also puts what is empty, 1 only what is full, 2 only what is darker, 3 as dark as can be,
+    4 mixes with what is there. A mix of over 100% comes out strange, in a render too."""
+    if target < 2:
+        if value == 0 and ink == 1:
+            return
+        c = 0 if value == 0 else value if colour < 0 else colour
+        if target == 0:
+            px[y, x, l] = c
+        else:
+            dc[y, x, l] = c
+        return
+    if ink == 3:
+        dark = 255 if value else 0
+    else:
+        if value == 0 and ink == 1:
+            return
+        v = min(255, 255 - value + max(0, colour))
+        if one != 1:
+            under = 255 if ink != 4 else 255 - fa[y, x, l] if target == 2 else 255 - fb[y, x, l]
+            v = int(np.float32(under) * np.float32(1 - one) + np.float32(v) * np.float32(one)) & 255
+        if two != 1:
+            v = int(np.float32(255) * np.float32(1 - two) + np.float32(v) * np.float32(two))
+        dark = _shade(255 - v)
+    sheet = fa if target == 2 else fb
+    if ink < 2 or ink == 4 or dark > sheet[y, x, l]:
+        sheet[y, x, l] = dark
+
+
+@njit(cache=True, nogil=True, inline="always", error_model="numpy")
+def _undo_single(px, py, ax, ay, bx, by, cx, cy, dx, dy):
+    """_undo with less exact numbers, because the renderer's mistakes in thin shapes come from those."""
+    k1x, k1y = cx - dx + ax - bx, cy - dy + ay - by
+    k4x, k4y, k5x, k5y = bx - ax, by - ay, dx - ax, dy - ay
+    k2 = np.float32(-4) * (k1x * k5y - k1y * k5x)
+    k3 = (ax - dx) * k4y - (ay - dy) * k4x
+    qx, qy = px - ax, py - ay
+    b = k3 - (k1x * qy - k1y * qx)
+    c = qx * k4y - qy * k4x
+    root = np.sqrt(b * b + k2 * c)
+    half = np.float32(0.5)
+    v = np.float32(-2) * c / (b + root)
+    ex, ey = qx - k5x * v, qy - k5y * v
+    u = (ex * ex + ey * ey) / ((k4x + k1x * v) * ex + (k4y + k1y * v) * ey)
+    if not (abs(u - half) <= half and abs(v - half) <= half):
+        v = np.float32(-2) * c / (b - root)
+        ex, ey = qx - k5x * v, qy - k5y * v
+        u = (ex * ex + ey * ey) / ((k4x + k1x * v) * ex + (k4y + k1y * v) * ey)
+    if abs(u - half) < half and abs(v - half) < half:
+        return u, v
+    return np.float32(-1), np.float32(-1)
+
+
+@njit(cache=True, nogil=True, error_model="numpy")
+def _paint_rows(px, dc, fa, fb, rows, atlas, off, aw, ah, sx, sy, x0, y0, x1, y1):
+    f = np.float32
+    for n in range(rows.shape[0]):
+        j = rows[n]
+        target, l, img, ink, colour, one, two = int(j[0]), int(j[1]), int(j[15]), int(j[16]), int(j[17]), j[18], j[19]
+        base, w, h = off[img], aw[img], ah[img]
+        sl, st, sr, sb = f(j[11] / w), f(j[12] / h), f(j[13] / w), f(j[14] / h)
+        if j[2] == 0:
+            left, top, right, bottom = _whole(j[3]), _whole(j[4]), _whole(j[5]), _whole(j[6])
+            if right <= left or bottom <= top or right <= x0 or left >= x1 or bottom <= y0 or top >= y1:
+                continue
+            across, down = f((sr - sl) / f(right - left)), f((sb - st) / f(bottom - top))
+            u0, v0 = f((sr - sl) / f((right - left) * 2) + sl), f((sb - st) / f((bottom - top) * 2) + st)
+            v = v0
+            for y in range(top, min(bottom, y1)):
+                if y >= y0:
+                    b = int(f(v * f(h)))
+                    inside = 0 <= v < 1
+                    u, group = u0, u0
+                    for x in range(left, min(right, x1)):
+                        if ink != 2:        # it does eight at once then
+                            k = (x - left) & 7
+                            if k == 0 and x > left:
+                                group = f(group + f(across * f(8)))
+                            u = f(group + f(f(k) * across))
+                        if x >= x0:
+                            a = int(f(u * f(w)))
+                            value = atlas[base + b * w + a] if inside and 0 <= u and a < w else 0
+                            _put(px, dc, fa, fb, target, y, x, l, value, ink, colour, one, two)
+                        if ink == 2:
+                            u = f(u + across)
+                v = f(v + down)
+            continue
+        # the renderer counts from the corner of what the camera sees
+        ax, ay, bx, by = f(j[3] + sx), f(j[4] + sy), f(j[5] + sx), f(j[6] + sy)
+        cx, cy, dx, dy = f(j[7] + sx), f(j[8] + sy), f(j[9] + sx), f(j[10] + sy)
+        ya, yb = max(y0, int(min(ay, by, cy, dy)) - sy), min(y1, int(np.ceil(max(ay, by, cy, dy))) - sy)
+        xa, xb = max(x0, int(min(ax, bx, cx, dx)) - sx), min(x1, int(np.ceil(max(ax, bx, cx, dx))) - sx)
+        if not (ya < yb and xa < xb):
+            continue
+        if (bx - ax) * (bx - ax) + (by - ay) * (by - ay) < f(0.1):       # it opens up corners that touch
+            far = np.sqrt((cx - bx) * (cx - bx) + (cy - by) * (cy - by))
+            if far > 0:
+                bx, by = bx + (cx - bx) / far * f(0.25), by + (cy - by) / far * f(0.25)
+        for y in range(ya, yb):
+            for x in range(xa, xb):
+                s, t = _undo_single(f(x + sx) + f(0.5), f(y + sy) + f(0.5), ax, ay, bx, by, cx, cy, dx, dy)
+                if s > 0:
+                    u, v = f(sl + s * (sr - sl)), f(st + t * (sb - st))
+                    value = atlas[base + int(v * f(h)) * w + int(u * f(w))] if 0 <= u < 1 and 0 <= v < 1 else 0
+                    _put(px, dc, fa, fb, target, y, x, l, value, ink, colour, one, two)
+
+
+@njit(cache=True, nogil=True, parallel=True)
+def _paint_many(px, dc, fa, fb, rows, atlas, off, aw, ah, sx, sy, x0, y0, x1, y1):
+    bands = 32
+    step = (y1 - y0 + bands - 1) // bands
+    for band in prange(bands):
+        _paint_rows(px, dc, fa, fb, rows, atlas, off, aw, ah, sx, sy, x0, y0 + band * step, x1, min(y1, y0 + band * step + step))
+
+
+def paint_rows(px, dc, fa, fb, rows, *rest):
+    """Copy pieces of pictures onto the layers, exactly like the renderer's copyPixels. See lingo.ROW."""
+    (_paint_many if len(rows) > 200 else _paint_rows)(px, dc, fa, fb, rows, *rest)
+
+
 @njit(cache=True, nogil=True, error_model="numpy")
 def place(quad, x, y, w, h, wide, high):
     """Put a part of a picture into four corners, on a sheet of its own.
@@ -254,123 +429,6 @@ def carve(px, sheet, left, top, img, dp, thick, x0, y0, x1, y1):
                             px[b, a, l] = colour
 
 
-@njit(cache=True, nogil=True, parallel=True)
-def slime(px, amount, solid, open_area, repeats, la, lb, seed, cx0, cy0, cx1, cy1, x0, y0, x1, y1):
-    """Drips: pick random pixels and pull their colour downwards."""
-    for band in prange((cy1 - cy0 + 3) // 4):
-        for cy in range(cy0 + band * 4, min(cy1, cy0 + band * 4 + 4)):
-            for cx in range(cx0, cx1):
-                m = amount[cx, cy]
-                if m <= 0:
-                    continue
-                r = _hash(seed * 7919 + cx * 104729 + cy * 1299709)
-                for lr in range(29, -1, -1):
-                    if lr < la or lr >= lb:
-                        continue
-                    g = 1 if 10 <= lr < 20 else 2
-                    s = solid[cx, cy, g]
-                    fc = open_area + (1 - open_area) * s
-                    deep = lr % 10 == 0 or s == 0
-                    n = int(m * (1.0 if deep else 0.2) * 0.01 * repeats * fc)
-                    for _ in range(n):
-                        r = _hash(r + 0x9e3779b9)
-                        ox, oy = r % 20, (r >> 5) % 20
-                        if not deep:
-                            if r & 0x10000:
-                                ox = 19 * ((r >> 17) & 1)
-                            else:
-                                oy = 19 * ((r >> 17) & 1)
-                        x, y = cx * 20 + ox, cy * 20 + oy
-                        c = px[y, x, lr]
-                        if c == 0:
-                            continue
-                        length = 3 + (r >> 18) % (1 + (r >> 21) % (1 + (r >> 24) % 6)) + 1
-                        l = min(29, lr + ((r >> 27) & 1))
-                        x += (r >> 28) & 1
-                        side = x + (1 if (r >> 29) & 1 else -1)
-                        for yy in range(max(y0, y), min(y1, y + length)):
-                            if x0 <= x < x1:
-                                px[yy, x, l] = c
-                            if x0 <= side < x1 and y < yy < y + length - 1:
-                                px[yy, side, l] = c
-
-
-@njit(cache=True, nogil=True, parallel=True)
-def dark_slime(px, amount, solid, la, lb, seed, cx0, cy0, cx1, cy1, x0, y0, x1, y1):
-    """Long streaks in a random shade, only where there is solid material above and below."""
-    H = px.shape[0]
-    for band in prange((cy1 - cy0 + 3) // 4):
-        for cy in range(cy0 + band * 4, min(cy1, cy0 + band * 4 + 4)):
-            for cx in range(cx0, cx1):
-                m = amount[cx, cy]
-                if m <= 0:
-                    continue
-                r = _hash(seed * 6151 + cx * 104729 + cy * 1299709)
-                for l in range(la, lb):
-                    s = solid[cx, cy, l // 10]
-                    deep = l % 10 == 0 or s == 0
-                    for _ in range(int(m * (1.0 if deep else 0.2) * 0.8 * s)):
-                        r = _hash(r + 0x9e3779b9)
-                        ox, oy = r % 20, (r >> 5) % 20
-                        if not deep:
-                            if r & 0x10000:
-                                ox = 19 * ((r >> 17) & 1)
-                            else:
-                                oy = 19 * ((r >> 17) & 1)
-                        x, y, n = cx * 20 + ox, cy * 20 + oy, 1 + (r >> 18) % 40
-                        if px[y, x, l] == 0 or y + n >= H or px[y + n, x, l] == 0:
-                            continue
-                        c = 1 + (r >> 24) % 3
-                        side = x + (1 if (r >> 29) & 1 else -1)
-                        for yy in range(max(y0, y), min(y1, y + n)):
-                            if x0 <= x < x1:
-                                px[yy, x, l] = c
-                            if x0 <= side < x1 and y < yy < y + n - 1:
-                                px[yy, side, l] = c
-
-
-@njit(cache=True, nogil=True, parallel=True)
-def black_goo(px, goo, amount, extra, seed, x0, y0, x1, y1):
-    """Fill solid ground with black, except in a ragged band next to open air. goo: 1 = green rim, 2 = black."""
-    H, W = px.shape[0], px.shape[1]
-    for y in prange(y0, y1):
-        for x in range(x0, x1):
-            goo[y, x] = 2 if amount[x // 20, y // 20] > 0 else 0
-    reach = 24
-    for band in prange(16):
-        step = (y1 - y0 + 15) // 16
-        by0, by1 = y0 + band * step, min(y1, y0 + (band + 1) * step)
-        for sy in range(max(0, by0 - reach) // 2 * 2, min(H, by1 + reach), 2):
-            for sx in range(max(0, x0 - reach) // 2 * 2, min(W, x1 + reach), 2):
-                if px[sy, sx, 0]:
-                    continue
-                near = False
-                for ox, oy in ((-3, 0), (3, 0), (0, -3), (0, 3)):
-                    a, b = sx + ox, sy + oy
-                    if 0 <= a < W and 0 <= b < H and px[b, a, 0]:
-                        near = True
-                if not near:
-                    # a 2x2 block can start in the band above this one
-                    for yy in range(max(by0, sy), min(by1, sy + 2)):
-                        for xx in range(max(x0, sx), min(x1, sx + 2)):
-                            goo[yy, xx] = 0
-                    continue
-                r = _hash(sx * 73856093 ^ sy * 19349663 ^ seed)
-                inner = 6 + (r & 0xff) % (1 + ((r >> 8) & 0xff) % 11) + extra
-                outer = max(inner + 1, 7 + ((r >> 16) & 0xff) % (1 + ((r >> 24) & 0xff) % 14) + extra)
-                for yy in range(max(by0, sy - outer), min(by1, sy + outer + 1)):
-                    for xx in range(max(x0, sx - outer), min(x1, sx + outer + 1)):
-                        d = (yy - sy) ** 2 + (xx - sx) ** 2
-                        if d <= inner * inner:
-                            goo[yy, xx] = 0
-                        elif d <= outer * outer and goo[yy, xx] == 2:
-                            goo[yy, xx] = 1
-    for y in prange(y0, y1):
-        for x in range(x0, x1):
-            if goo[y, x]:
-                px[y, x, 0] = 1 if goo[y, x] == 2 else 2
-
-
 LIGHT_MARGIN = 300      # the renderer adds the 150 pixel light margin twice, so this copies that
 
 
@@ -440,11 +498,13 @@ def unlight(px):
 
 
 @njit(cache=True, nogil=True, parallel=True)
-def compose(px, dc, fx, out, left, top, camx, camy, corners, lut, sky):
+def compose(px, dc, fx, fb, out, left, top, camx, camy, corners, ox, oy, lut, sky):
     """Flatten the sublayers with the same perspective the game render has for this camera.
 
-    dc: which painted colour each pixel has, 0 for none, or NO_TONES. fx: how strong its effect colour is, or NO_TONES.
+    dc: which painted colour each pixel has, 0 for none, or NO_TONES. fx, fb: how strong effect colours A and B are, or NO_TONES.
+    corners: which way this camera pulls each corner of the layers. ox, oy: from here to the pictures that those are, see lingo.offset.
     """
+    f = np.float32
     H, W = px.shape[0], px.shape[1]
     oh, ow = out.shape
     bent = False
@@ -467,12 +527,17 @@ def compose(px, dc, fx, out, left, top, camx, camy, corners, lut, sky):
             for l in range(30):
                 x, y = xs[i, l], ys[j, l]
                 if bent:
-                    u = min(1.0, max(0.0, (x - camx + 300) / 2000.0))
-                    v = min(1.0, max(0.0, (y - camy + 200) / 1200.0))
-                    f = (l - 5) * 3.75
-                    a, b, cc, d = (1 - u) * (1 - v), u * (1 - v), u * v, (1 - u) * v
-                    x -= int(f * (a * corners[0, 0] + b * corners[1, 0] + cc * corners[2, 0] + d * corners[3, 0]))
-                    y -= int(f * (a * corners[0, 1] + b * corners[1, 1] + cc * corners[2, 1] + d * corners[3, 1]))
+                    k = (l - 5) * 3.75
+                    a, b = _undo_single(f(x + ox) + f(0.5), f(y + oy) + f(0.5), f(corners[0, 0] * k), f(corners[0, 1] * k),
+                                        f(2000 + corners[1, 0] * k), f(corners[1, 1] * k), f(2000 + corners[2, 0] * k),
+                                        f(1200 + corners[2, 1] * k), f(corners[3, 0] * k), f(1200 + corners[3, 1] * k))
+                    if 0 < a < 1 and 0 <= b < 1:
+                        x, y = int(a * f(2000)) - ox, int(b * f(1200)) - oy
+                    else:       # a render ends here, but there can be more of the room to show
+                        u, v = min(1.0, max(0.0, (x + ox) / 2000)), min(1.0, max(0.0, (y + oy) / 1200))
+                        for n, share in enumerate(((1 - u) * (1 - v), u * (1 - v), u * v, (1 - u) * v)):
+                            x -= int(k * share * corners[n, 0])
+                            y -= int(k * share * corners[n, 1])
                 if x < 0 or y < 0 or x >= W or y >= H:
                     continue
                 p = px[y, x, l]
@@ -481,8 +546,10 @@ def compose(px, dc, fx, out, left, top, camx, camy, corners, lut, sky):
                     c = lut[l, p >> 7, code]
                     # both of these are the way a render stores them
                     if 4 <= code < 10:
-                        if fx.shape[0] > 1 and fx[y, x, l]:
-                            c |= (1 + (code & 1)) << 8 | np.uint32(min(254, fx[y, x, l])) << 16
+                        sheet = fb if code & 1 else fx
+                        c |= (1 + (code & 1)) << 8
+                        if sheet.shape[0] > 1:
+                            c |= np.uint32(min(254, sheet[y, x, l])) << 16
                     elif dc.shape[0] > 1 and dc[y, x, l]:
                         c |= 8 << 8 | (255 - np.uint32(dc[y, x, l])) << 16
                     break

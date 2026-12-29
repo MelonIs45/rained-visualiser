@@ -192,7 +192,7 @@ class Worker(threading.Thread):
             self.out.put(("status", "Stopped: " + traceback.format_exc().strip().splitlines()[-1]))
 
     def _run(self):
-        self.out.put(("status", "Starting (the very first start takes a minute or two)..."))
+        self.out.put(("status", "Starting (the very first start takes a few minutes)..."))
         import level
         import renderer
         rained = self.settings["rained_dir"]
@@ -212,6 +212,7 @@ class Worker(threading.Thread):
         self._clean_levels()            # in case an earlier run was killed halfway
         roomsender.clean(self.data_dir)
         session, beat, shown_view, shown, shown_look, drawn = int(time.time() * 1000), 0, "", None, None, None
+        fine = 0        # how many times a rough picture has been made right
 
         while not self.stop.is_set():
             now = time.time()
@@ -245,10 +246,12 @@ class Worker(threading.Thread):
                 self.last_change = now
                 self._stop_real()
                 self.renderer.update(self.level)
+            elif self.renderer.rough and now - self.last_change > 1 and self.renderer.refine(self._waiting):
+                fine += 1
             camera = self._camera()
             look, pipes = self.look, self.pipes
-            if (self.version, camera) != drawn:
-                drawn = (self.version, camera)
+            if (self.version, fine, camera) != drawn:
+                drawn = (self.version, fine, camera)
                 codes, left, top = self.renderer.picture(camera, self.code_table, 0xffffff)
                 tones = self.renderer.tones(codes, left, top, camera)
                 lines, symbols = self.renderer.pipe_lines(camera), self.renderer.pipe_symbols(camera)
@@ -278,10 +281,6 @@ class Worker(threading.Thread):
         k.blit(px, np.zeros((1, k.JOB), np.int64), *self.renderer.assets.lookup(), *area) \
             if self.renderer.assets.image("pxl") >= 0 else None
         k.merge_front(px, 0, *area)
-        one, solid = np.ones((1, 1), np.float32), np.zeros((1, 1, 3), np.float32)
-        k.slime(px, one, solid, 0.5, 1.0, 0, 30, 0, 0, 0, 1, 1, *area)
-        k.dark_slime(px, one, solid, 0, 30, 0, 0, 0, 1, 1, *area)
-        k.black_goo(px, goo, one, 0, 0, *area)
         lamp = np.zeros((320, 320), np.uint8)
         k.light(px, lamp, goo, np.empty(lamp.shape, np.int8), 0.0, 1.0, 1)
         k.unlight(px)
@@ -291,7 +290,7 @@ class Worker(threading.Thread):
         sheet, rgb = k.place(quad, 0.0, 0.0, 2.0, 2.0, 2, 2), np.zeros((4, 3), np.uint8)
         k.soft(px, *sheet, rgb, 0, 1, np.zeros(7), np.zeros(3, np.int64), k.NO_TONES, rgb[0, :1], 0, *area)
         k.carve(px, *sheet, rgb, 0, 1, *area)
-        k.compose(px, k.NO_TONES, k.NO_TONES, i32.copy(), 0, 0, 0.0, 0.0, np.zeros((4, 2)), np.zeros((30, 2, 16), np.uint32), np.uint32(0))
+        k.compose(px, k.NO_TONES, k.NO_TONES, k.NO_TONES, i32.copy(), 0, 0, 0.0, 0.0, np.zeros((4, 2)), 0, 0, np.zeros((30, 2, 16), np.uint32), np.uint32(0))
         k.shade(i32, i32.copy(), 0.0, 0.0, np.zeros((8, 32, 3)), np.zeros((256, 3)), np.zeros((64, 64)),
                 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0)
         k.show(np.empty((2, 2, 3), np.uint8), i32, 0, 0, i32, 0, 0, False, 0.0, 0.0, 1.0, np.zeros(4), 0, 0, True)
@@ -397,6 +396,20 @@ class Worker(threading.Thread):
                     lv.set_cell(x, y, l, int(p[3]), objects, p[5], p[6], int(float(p[7])) >= 0)
             self.level, self.source, changed = lv, None, True
         return changed
+
+    def _waiting(self):
+        """Has something changed that hasn't been read yet?"""
+        if self.stop.is_set():
+            return True
+        if not self.live:
+            return False
+        try:
+            text = read_text(os.path.join(LIVE, "latest.txt"))
+            if text.endswith("END\n") and text.split("\t")[0] != self.snap:
+                return True
+            return os.path.getsize(os.path.join(LIVE, f"delta_{self.snap}.txt")) > self.delta_pos
+        except OSError:
+            return False
 
     def _read_file(self):
         """Without the live link: show the given (or most recent) level, refreshed whenever it is saved."""
