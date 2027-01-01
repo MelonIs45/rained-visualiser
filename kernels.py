@@ -556,34 +556,139 @@ def compose(px, dc, fx, fb, out, left, top, camx, camy, corners, ox, oy, lut, sk
             out[j, i] = c
 
 
-@njit(cache=True, nogil=True, parallel=True)
-def show(out, back, bl, bt, real, rl, rt, use_real, x0, y0, s, clip, water_y, water_r, in_front):
-    """Scale the picture into the window. out is [h, w, 3]; x0, y0 is the room pixel in the window's corner.
+@njit(cache=True, nogil=True, inline="always")
+def _pick(x, y, back, bl, bt, real, rl, rt, use_real):
+    """Colour and depth of a room pixel (see shade): of the real render where there is one, or the estimate. 0 outside both."""
+    if use_real and 0 <= x - rl < real.shape[1] and 0 <= y - rt < real.shape[0]:
+        return int(real[y - rt, x - rl])
+    if 0 <= x - bl < back.shape[1] and 0 <= y - bt < back.shape[0]:
+        return int(back[y - bt, x - bl])
+    return 0
 
-    in_front: the water covers everything, instead of leaving the front faces dry (see shade).
+
+NOTHING = 0xff18181c       # colour of places outside the picture
+
+
+@njit(cache=True, nogil=True)
+def flatten_part(flat, left, top, x0, y0, x1, y1, back, wet, bl, bt, real, real_wet, rl, rt, use_real, over, clip,
+                 front, rear, front_c, rear_c, dry):
+    """One part of what flatten makes, with one processor core. Waking all of them 40 times a second costs far more."""
+    x0, x1, y0, y1 = max(x0, left), min(x1, left + flat.shape[1]), max(y0, top), min(y1, top + flat.shape[0])
+    high = min(front.min(), rear.min()) if len(front) else 1e9          # the first row with water
+    off = -0.075 + 0.095 * dry
+    for y in range(y0, y1):
+        inside = clip[1] <= y < clip[3]
+        falls = 0 <= y < over.shape[0]
+        for x in range(x0, x1):
+            c = 0
+            if inside and clip[0] <= x < clip[2]:
+                c = _pick(x, y, back, bl, bt, real, rl, rt, use_real)
+            depth = (c >> 24) - 1
+            if depth < 0:
+                flat[y - top, x - left] = np.uint32(NOTHING)
+                continue
+            if falls and 0 <= x < over.shape[1] and over[y, x]:
+                c = int(over[y, x])
+            if y >= high and 0 <= x < front.shape[0]:
+                if y >= front[x]:
+                    if depth >= dry:
+                        c = _pick(x, y, wet, bl, bt, real_wet, rl, rt, use_real)
+                elif y >= rear[x]:
+                    far = (front[x] - y) / (front[x] - rear[x])
+                    if depth / 30 >= far + off:
+                        c = 0
+                        for k in range(3):
+                            c = c << 8 | int(front_c[x, k] + (rear_c[x, k] - front_c[x, k]) * far)
+            flat[y - top, x - left] = np.uint32(0xff000000 | c & 0xffffff)
+
+
+@njit(cache=True, nogil=True, parallel=True)
+def flatten(flat, left, top, back, wet, bl, bt, real, real_wet, rl, rt, use_real, over, clip, front, rear, front_c, rear_c, dry):
+    """Put the room, the water and the waterfalls together in one picture, at the room's own size.
+
+    flat: 0xffRRGGBB, its first pixel is room pixel left, top. wet, real_wet: what the pictures look like below the water
+    (see soak). over: the waterfalls (see pour). clip: the part of the room to show.
+    front, rear, front_c, rear_c: the edges of the water surface for each room pixel across, and their colours (see water.py).
+    dry: how many layers from the front the water leaves dry.
     """
-    h, w = out.shape[0], out.shape[1]
-    n = 1 if abs(s - np.round(s)) < 0.01 else 2         # average 2x2 samples unless the scale is a whole number
-    for j in prange(h):
-        for i in range(w):
-            r = g = b = 0
-            for v in range(n):
-                for u in range(n):
-                    x = int(np.floor(x0 + (i + (u + 0.5) / n) / s))
-                    y = int(np.floor(y0 + (j + (v + 0.5) / n) / s))
-                    c = 0x18181c
-                    if clip[0] <= x < clip[2] and clip[1] <= y < clip[3]:
-                        if use_real and 0 <= x - rl < real.shape[1] and 0 <= y - rt < real.shape[0]:
-                            c = int(real[y - rt, x - rl])
-                        elif 0 <= x - bl < back.shape[1] and 0 <= y - bt < back.shape[0]:
-                            c = int(back[y - bt, x - bl])
-                    cr, cg, cb = (c >> 16) & 255, (c >> 8) & 255, c & 255
-                    if c >> 24 and y >= water_y and 0 <= x < water_r and (in_front or c >> 24 != 0x7f):
-                        cr, cg, cb = (cr * 5 + 8 * 5) // 10, (cg * 5 + 34 * 5) // 10, (cb * 5 + 64 * 5) // 10
-                    r += cr
-                    g += cg
-                    b += cb
-            out[j, i, 0], out[j, i, 1], out[j, i, 2] = r // (n * n), g // (n * n), b // (n * n)
+    for n in prange((flat.shape[0] + 15) // 16):
+        j = n * 16
+        flatten_part(flat, left, top, left, top + j, left + flat.shape[1], top + j + 16, back, wet, bl, bt, real, real_wet,
+                     rl, rt, use_real, over, clip, front, rear, front_c, rear_c, dry)
+
+
+@njit(cache=True, nogil=True)
+def scale(out, flat, xs, ys, left, top, right, bottom):
+    """Scale a part of the picture into the window. out is 0xffRRGGBB too.
+
+    xs, ys: for each column and row of the window, the two columns or rows of flat to mix. Once is enough if they are all equal.
+    """
+    once = xs.shape[1] == 1
+    pair, eight, two = np.uint32(0xff00ff), np.uint32(8), np.uint32(2)
+    # the edge of flat lies outside the room, and columns of the window that only need that don't have to be mixed
+    first, last = left, right
+    while left < right and xs[left, -1] == 0:
+        left += 1
+    while left < right and xs[right - 1, 0] == flat.shape[1] - 1:
+        right -= 1
+    wide = right - left
+    mixed = np.empty((2, 2, wide), np.uint32)       # two rows of the picture mixed sideways: red and blue, then alpha and green
+    have = np.array([-1, -1])
+    for j in range(top, bottom):
+        out[j, first:left] = np.uint32(NOTHING)
+        out[j, right:last] = np.uint32(NOTHING)
+        if j > top and ys[j, 0] == ys[j - 1, 0] and ys[j, -1] == ys[j - 1, -1]:
+            out[j, left:right] = out[j - 1, left:right]
+            continue
+        row = out[j, left:right]
+        if once:
+            a = flat[ys[j, 0]]
+            for i in range(wide):
+                row[i] = a[xs[left + i, 0]]
+            continue
+        for n in range(2):          # neighbouring rows of the window mostly need the same rows of the picture
+            y = ys[j, n]
+            if have[y & 1] != y:
+                have[y & 1] = y
+                a, odd, even = flat[y], mixed[y & 1, 0], mixed[y & 1, 1]
+                for i in range(wide):
+                    p, q = a[xs[left + i, 0]], a[xs[left + i, 1]]
+                    odd[i] = (p & pair) + (q & pair)
+                    even[i] = (p >> eight & pair) + (q >> eight & pair)
+            if n == 0:
+                place = y & 1
+                if ys[j, 1] != y and ys[j, 1] & 1 == place:     # far apart when zoomed out: both would use the same place
+                    spare = mixed[place].copy()
+                    other = ys[j, 1]
+                    a = flat[other]
+                    for i in range(wide):
+                        p, q = a[xs[left + i, 0]], a[xs[left + i, 1]]
+                        u = spare[0, i] + (p & pair) + (q & pair)
+                        v = spare[1, i] + (p >> eight & pair) + (q >> eight & pair)
+                        row[i] = (u >> two & pair) | (v >> two & pair) << eight
+                    break
+        else:
+            a, b, c, d = mixed[place, 0], mixed[ys[j, 1] & 1, 0], mixed[place, 1], mixed[ys[j, 1] & 1, 1]
+            for i in range(wide):
+                row[i] = (a[i] + b[i] >> two & pair) | (c[i] + d[i] >> two & pair) << eight
+
+
+@njit(cache=True, nogil=True)
+def along(width, x, y, light):
+    """Height and light of a line of points for each pixel from 0 to width. Where steep waves fold over, the top counts."""
+    high, lit = np.full(width, np.inf), np.zeros(width)
+    for i in range(len(x) - 1):
+        a, b = (i, i + 1) if x[i] <= x[i + 1] else (i + 1, i)
+        for p in range(max(0, int(np.ceil(x[a]))), min(width, int(np.floor(x[b])) + 1)):
+            t = (p - x[a]) / max(1e-6, x[b] - x[a])
+            line = y[a] + (y[b] - y[a]) * t
+            if line < high[p]:
+                high[p], lit[p] = line, light[a] + (light[b] - light[a]) * t
+    for p in range(width):          # beyond the ends of the line
+        if high[p] == np.inf:
+            e = 0 if p < x[0] else -1
+            high[p], lit[p] = y[e], light[e]
+    return high, lit
 
 
 @njit(cache=True, nogil=True, inline="always")
@@ -599,12 +704,92 @@ def _noise(tex, u, v):
 
 
 @njit(cache=True, nogil=True, parallel=True)
+def soak(codes, out, ox, oy, near, far, noise, surface):
+    """Colour a room as it looks below the water, the way the game's water shader does, with time standing still.
+
+    codes, ox, oy: as for shade. near, far: the palette's water colours, 0 to 255. surface: row of the codes the water begins at.
+    """
+    h, w = codes.shape
+    bottom = 794 - oy       # the game counts from just below the screen up to the surface
+    turn = 2 * np.pi
+    for j in prange(max(0, int(surface) - 140), h):         # waves can reach above the still surface
+        up = min(1.0, max(0.0, (bottom - j) / max(1.0, bottom - surface)))
+        power = min(1.0, max(0.5, 1 - up ** 10))
+        v = 1 - (j + oy + 0.5) / 800
+        for i in range(w):
+            code = codes[j, i]
+            depth = 1.0 if code & 0xffffff == 0xffffff else ((max(1, int(code & 255)) - 1) % 30) / 30
+            depth = depth ** power * up
+            u = (i + ox + 0.5) / 1400
+            a = _noise(noise, depth / 10 + (u + (0.5 - u) * depth / 3) * 2.1, depth / 5 + (v + (0.5 - v) * depth / 3) * 2.1)
+            b = _noise(noise, depth / 7 + (u + (0.5 - u) * depth / 5) * 1.3, depth / 8 + (v + (0.5 - v) * depth / 6) * 1.3)
+            if max(np.sin(a * 7 * turn), np.sin(b * 6.33 * turn)) > 0.9905:       # the glints
+                depth = min(1.0, depth + 0.1 * (1 - abs(0.5 - depth) * 2) * up)
+            c = 1
+            for n in range(3):
+                c = c << 8 | int(near[n] + (far[n] - near[n]) * depth)
+            out[j, i] = np.uint32(c)
+
+
+WAVE = np.sin(np.arange(4096) / 2048 * np.pi) * 0.5 + 0.5         # one turn of a wave, from 0 to 1
+
+
+@njit(cache=True, nogil=True)
+def pour(over, back, bl, bt, real, rl, rt, use_real, left, top, width, bottom, flow, time, cx, cy, near, far, noise):
+    """Draw a waterfall as it is at a time in seconds, the way the game's shader does.
+
+    over: a picture of the whole room, 0 where there is no water yet. left, top, width, bottom: in room pixels.
+    cx, cy: the camera's corner. near, far: the palette's water colours, 0 to 255.
+    """
+    time /= 5
+    x0, x1 = max(0, left), min(over.shape[1], left + width)
+    if x0 >= x1:
+        return
+    h, w = noise.shape
+    # the pattern is the same picture stretched tall, so mix its columns once and then only mix down the rows
+    columns = np.empty((h, x1 - x0))
+    for i in range(x1 - x0):
+        u = ((x0 + i - cx + 0.5) / 1400 * 15 % 1) * w - 0.5
+        a = int(np.floor(u))
+        f = u - a
+        for k in range(h):
+            columns[k, i] = noise[k, a % w] * (1 - f) + noise[k, (a + 1) % w] * f
+    tones = np.empty(11, np.uint32)         # there are only ten steps of depth
+    for k in range(11):
+        c = 1
+        for n in range(3):
+            c = c << 8 | int(near[n] + (far[n] - near[n]) * (k / 10) ** 0.7)
+        tones[k] = c
+    beat = 0.8 * time % 1
+    for y in range(max(0, int(top)), min(over.shape[0], int(np.ceil(bottom)))):
+        up = (bottom - y - 0.5) / (bottom - top)
+        end = min(up, 1 - up) * 100
+        v = (1.8 * time + (1 - (y - cy + 0.5) / 800) * 0.2) % 1 * h - 0.5
+        b = int(np.floor(v))
+        g = v - b
+        upper, lower = columns[b % h], columns[(b + 1) % h]
+        for x in range(x0, x1):
+            if _pick(x, y, back, bl, bt, real, rl, rt, use_real) >> 24 < 6:         # the front of the level hides it
+                continue
+            i = x - x0
+            wave = WAVE[int((beat + (upper[i] * (1 - g) + lower[i] * g) * 3) * 4096 + 0.5) & 4095]
+            if wave < 1 - flow:
+                continue
+            across = (x - left + 0.5) / width
+            if min(min(across, 1 - across) * 10, end) + wave < 1:
+                continue
+            c = _pick(x, y - int((wave - 0.5) * 20.8), back, bl, bt, real, rl, rt, use_real)    # what is behind it looks bent
+            depth = ((c >> 24) - 1) / 30 if c else 1.0
+            over[y, x] = tones[int((depth * 0.8 + wave * 0.2) * 10)]
+
+
+@njit(cache=True, nogil=True, parallel=True)
 def shade(codes, out, ox, oy, pal, decals, noise, light, grime, darkness, brightness, contrast, saturation, hue):
     """Colour a room the way the game's level shader does, with time standing still.
 
     codes: red | green << 8 | blue << 16 of the rendered room. ox, oy: its corner relative to the camera.
     pal: [row from the top, column, rgb], 0 to 1. noise: rows from the bottom.
-    out: 0xffRRGGBB, or 0x7fRRGGBB for the front faces, which is all the game puts in front of water that is behind.
+    out: 0xDDRRGGBB, where DD is 1 for the front faces, 2 for the layer behind them, up to 31 for the sky.
     """
     h, w = codes.shape
     cos, sin, k = np.cos(hue), np.sin(hue), 0.57735
@@ -616,7 +801,7 @@ def shade(codes, out, ox, oy, pal, decals, noise, light, grime, darkness, bright
         c = np.zeros(3)
         for i in range(w):
             code = codes[j, i]
-            mark = 0xff000000
+            mark = 31 << 24
             red, green, blue = int(code & 255), int((code >> 8) & 255), int((code >> 16) & 255)
             if red == 255 and green == 255 and blue == 255:
                 for n in range(3):
@@ -635,8 +820,7 @@ def shade(codes, out, ox, oy, pal, decals, noise, light, grime, darkness, bright
                     shadow = 0.0
                 kind = min(2, max(0, (red - 1) // 30))
                 red = max(0, red - 1) % 30
-                if red == 0:
-                    mark = 0x7f000000
+                mark = (red + 1) << 24
                 if shadow == 0 and light < 0.875:
                     s = _noise(noise, u * 0.5 - 0.003 * (red + 1), 1 - v * 0.5 - 0.003 * (red + 1))
                     s = 0.5 + np.sin(((s - v) % 1.0) * turn) * 0.5

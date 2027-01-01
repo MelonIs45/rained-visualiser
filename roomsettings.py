@@ -2,6 +2,9 @@
 import glob
 import os
 import re
+import time
+
+from roomitems import SPOT, Effect, Sound, join, merge, split
 
 # mods that come with the game; their rooms are never offered
 BUILT_IN = {"devtools", "expedition", "jollycoop", "moreslugcats", "rwremix", "versioning", "watcher"}
@@ -17,10 +20,13 @@ DEFAULTS = {
     "TerrainLight": 0.5, "TerrainStainAmount": 0.0, "TerrainStainBrightness": 0.5, "TerrainStainHeight": 0.0,
     "TerrainWaves": 0.0, "TerrainEdgeRadius": 60.0, "TerrainGooHeight": 1.0, "TerrainGrain": 0.35,
     "TerrainDepth": -5.0, "TerrainSkyFade": 0.0, "TerrainPalette": "NO PALETTE"}
-DANGERS = ["Rain", "Flood", "FloodAndRain", "None", "Thunder", "AerieBlizzard"]
 # screen-wide adjustments, which live inside the packed Effects line
 SCREEN_EFFECTS = ("Darkness", "Brightness", "Contrast", "Desaturation", "Hue")
 PACKED = ("Effects", "PlacedObjects", "AmbientSounds", "Triggers")
+WORDS = {"PlacedObjects": "objects", "AmbientSounds": "sounds", "Effects": "effects"}   # what to call them to the user
+# what stays with the room when it is saved as a template
+ROOM_ONLY = ("Template", "PlacedObjects", "Triggers", "FadePalette", "TerrainFadePalette", "RoomSpecificScriptActive",
+             "WetTerrain")
 
 
 def mods_folder(game_dir):
@@ -130,18 +136,22 @@ def number(value):
     return f"{round(value, 4):.4f}".rstrip("0").rstrip(".") if isinstance(value, float) else str(value)
 
 
-def write(path, changes):
-    """Change only the given lines ({name: text, or None to remove}); the rest of the file stays exactly as it was."""
-    try:
-        with open(path, "rb") as f:
-            old = f.read()
-    except FileNotFoundError:
-        old = b""
+def write(path, changes, start=None):
+    """Change only the given lines ({name: text, or None to remove}); the rest of the file stays exactly as it was.
+
+    A file that doesn't exist yet begins as a copy of `start`.
+    """
+    old = b""
+    for source in (path, start):
+        try:
+            with open(source, "rb") as f:
+                old = f.read()
+            break
+        except (FileNotFoundError, TypeError):
+            pass
     newline = b"\r\n" if b"\r\n" in old or b"\n" not in old else b"\n"
     lines = old.splitlines(keepends=True)
     for name, value in changes.items():
-        if name in SCREEN_EFFECTS:
-            continue
         key = name.encode() + b": "
         found = [i for i, line in enumerate(lines) if line.lstrip(b"\xef\xbb\xbf").startswith(key)]
         if value is None:
@@ -176,43 +186,70 @@ def slugcat_versions(path):
 
 
 class RoomSettings:
-    """The settings that apply to one room, plus changes that haven't been saved."""
+    """The settings that apply to one room, plus changes that haven't been saved.
 
-    def __init__(self, game_dir, room, palette=None):
-        self.game_dir, self.room, self.start_palette = game_dir, room, palette
+    With a timeline, these are the settings one slugcat uses instead, from a file of its own.
+    """
+
+    def __init__(self, game_dir, room, palette=None, timeline=None):
+        self.game_dir, self.room, self.start_palette, self.timeline = game_dir, room, palette, timeline
         self.edits = {}             # name -> new value, or None to go back to the region's default
-        self.path = None
+        self.base = {}              # for the packed lines in edits: what the file said when they were changed
+        self.undo, self.redo = [], []
+        self.step, self.step_time = None, 0
+        self.main = self.path = None
         self.chosen = False         # the user has picked between several mods
         self.stamp = None
+        self.reload()
+
+    def choose(self, file):
+        """Use the copy of the room in another mod."""
+        self.main, self.chosen = file, True
         self.reload()
 
     def reload(self):
         """Look at the files again. Unsaved changes are kept."""
         self.files = find_settings(self.game_dir, self.room)
-        if self.path not in self.files:
-            self.path, self.chosen = (self.files[0] if self.files else None), False
-        self.file = read(self.path)
-        mod = mod_name(self.game_dir, self.path) if self.path else None
+        if self.main not in self.files:
+            self.main, self.chosen = (self.files[0] if self.files else None), False
+        self.path = self.main
+        if self.timeline and self.main:
+            self.path = f"{self.main[:-4]}-{self.timeline}.txt"
+        self.file = read(self._source())
+        mod = mod_name(self.game_dir, self.main) if self.main else None
         region = self.room.split("_")[0].lower()
         in_region = "_" in self.room and not (
-            self.path and os.path.basename(os.path.dirname(self.path)).lower() == "levels")
+            self.main and os.path.basename(os.path.dirname(self.main)).lower() == "levels")
         names = read(find_asset(self.game_dir, "world", region, "properties.txt", first=mod)) \
             .get("Room Setting Templates", "") if in_region else ""
-        self.templates = {}
+        self.templates, self.template_files = {}, {}
         for name in names.split(","):
             if name.strip():
                 full = f"{region}_settingstemplate_{name.strip().lower()}"
-                self.templates[full] = read(find_asset(self.game_dir, "world", region, full + ".txt", first=mod))
-        for name in list(self.edits):       # drop changes that have since been made in the file
-            self.set(name, self.edits[name])
+                self.template_files[full] = find_asset(self.game_dir, "world", region, full + ".txt", first=mod)
+                self.templates[full] = read(self.template_files[full])
+        self._tidy()
+
+    def _source(self):
+        """The file the game would read: a slugcat without a file of its own uses the normal one."""
+        return self.path if self.path and os.path.exists(self.path) else self.main
+
+    def _tidy(self):
+        """Bring the unsaved changes in line with the file, and drop those that have since been made there."""
+        for name in list(self.edits):
+            if name in PACKED and self.file.get(name) != self.base.get(name):
+                self.edits[name] = merge(self.base.get(name), self.edits[name], self.file.get(name))
+                self.base[name] = self.file.get(name)
+            self._put(name, self.edits[name])
 
     def refresh(self):
         """Reload if the file was changed by something else. Returns True if it was."""
+        source = self._source()
         try:
-            s = os.stat(self.path) if self.path else None
+            s = os.stat(source) if source else None
         except OSError:
             s = None
-        stamp = (self.path, s and (s.st_mtime_ns, s.st_size))
+        stamp = (source, s and (s.st_mtime_ns, s.st_size))
         if stamp == self.stamp and self.path:
             return False
         before = (self.file, self.path)
@@ -240,12 +277,20 @@ class RoomSettings:
             return effect_amount(values.get("Effects"), name)
         return self._convert(name, values.get(name))
 
+    def is_changed(self, name):
+        """Whether a setting has an unsaved change."""
+        if name in SCREEN_EFFECTS:
+            return "Effects" in self.edits and self.own(name) != self.saved(name)
+        return name in self.edits
+
     def saved(self, name):
         """What the room's own file says, or None."""
         return self._in(self.file, name)
 
     def own(self, name):
         """What the room itself sets, counting unsaved changes, or None."""
+        if name in SCREEN_EFFECTS:
+            return effect_amount(self.own("Effects"), name)
         return self.edits[name] if name in self.edits else self.saved(name)
 
     def template(self):
@@ -267,34 +312,146 @@ class RoomSettings:
 
     def fade(self):
         """(palette, [amount per camera]) or None."""
-        text = self.own("FadePalette")
+        fade = self.terrain_fade("FadePalette")
         try:
-            parts = [p.strip() for p in text.split(",")]
-            return int(parts[0]), [float(p) for p in parts[1:] if p]
+            return int(fade[0]), fade[1]
+        except (TypeError, ValueError):
+            return None
+
+    def terrain_fade(self, name="TerrainFadePalette"):
+        """(name of the palette, [amount per camera]) or None."""
+        try:
+            parts = [p.strip() for p in self.own(name).split(",")]
+            return parts[0], [float(p) for p in parts[1:] if p]
         except (AttributeError, ValueError):
             return None
 
+    # ---- effects, objects and sounds ---------------------------------------------------------------------------------
+
+    def items(self, name):
+        """The room's own items in a packed line, as text."""
+        return split(self.own(name))
+
+    def set_items(self, name, items, step=None):
+        self.set(name, join(items), step)
+
+    def effects(self):
+        """[(effect, where it comes from)]: "own", "override" (the region's is replaced) or "region"."""
+        theirs = {}
+        for text in split(self.templates.get(self.template(), {}).get("Effects")):
+            effect = Effect(text)
+            theirs.setdefault(effect.name, effect)
+        own = [Effect(text) for text in self.items("Effects")]
+        names = {e.name for e in own}
+        return [(e, "override" if e.name in theirs else "own") for e in own] + \
+            [(e, "region") for name, e in theirs.items() if name not in names]
+
+    def sounds(self):
+        """[(sound, where it comes from)], like effects(). Sounds from one spot always belong to the room itself."""
+        theirs = {}
+        for text in split(self.templates.get(self.template(), {}).get("AmbientSounds")):
+            sound = Sound(text)
+            theirs.setdefault(sound.key, sound)
+        own = [Sound(text) for text in self.items("AmbientSounds")]
+        keys = {s.key for s in own}
+        return [(s, "override" if s.type != SPOT and s.key in theirs else "own") for s in own] + \
+            [(s, "region") for key, s in theirs.items() if key not in keys]
+
     # ---- changes ---------------------------------------------------------------------------------------------------
 
-    def set(self, name, value):
-        """Change a setting without saving. None goes back to the region's default."""
+    def set(self, name, value, step=None):
+        """Change a setting without saving. None goes back to the region's default.
+
+        Changes with the same step that follow each other quickly, such as dragging something, are undone together.
+        """
+        now = time.monotonic()
+        if step is None or step != self.step or now - self.step_time > 2:
+            self.undo.append((dict(self.edits), dict(self.base)))
+            del self.undo[:-200]
+        self.redo.clear()
+        self.step, self.step_time = step, now
+        self._put(name, value)
+
+    def _put(self, name, value):
+        if name in SCREEN_EFFECTS:
+            name, value = "Effects", change_effect(self.own("Effects"), name, value)
         saved = self.saved(name)
-        same = value == saved or (isinstance(value, float) and isinstance(saved, float) and abs(value - saved) < 5e-5)
+        same = value == saved or (isinstance(value, float) and isinstance(saved, float) and abs(value - saved) < 5e-5) \
+            or name in PACKED and split(value) == split(saved)
         if same:
             self.edits.pop(name, None)
+            self.base.pop(name, None)
         else:
+            if name in PACKED and name not in self.edits:
+                self.base[name] = saved
             self.edits[name] = value
+
+    def step_back(self, forward=False):
+        """Undo or redo one change. Returns False if there is none."""
+        here, there = (self.redo, self.undo) if forward else (self.undo, self.redo)
+        if not here:
+            return False
+        there.append((self.edits, self.base))
+        self.edits, self.base = here.pop()
+        self.step = None
+        self._tidy()
+        return True
+
+    def discard(self):
+        """Forget every unsaved change. This can be undone too."""
+        self.undo.append((dict(self.edits), dict(self.base)))
+        self.redo.clear()
+        self.edits, self.base, self.step = {}, {}, None
+
+    def changed_words(self):
+        """What the unsaved changes are, for showing to the user."""
+        return [WORDS.get(name, name) for name in self.edits]
 
     def save(self):
         """Write the unsaved changes into self.path."""
-        now, changes = read(self.path), {}
-        effects = now.get("Effects")
-        for name, value in self.edits.items():
-            if name in SCREEN_EFFECTS:
-                effects = change_effect(effects, name, value)
-                changes["Effects"] = effects
-            else:
-                changes[name] = None if value is None else number(value)
-        write(self.path, changes)
-        self.edits = {}
         self.reload()
+        write(self.path, {name: None if value is None else number(value) for name, value in self.edits.items()}, self.main)
+        self.edits, self.base = {}, {}
+        self.undo.clear()
+        self.redo.clear()
+        self.reload()
+
+    # ---- templates -------------------------------------------------------------------------------------------------
+
+    def template_path(self, name):
+        """Where a region template belongs in the mod that has the room."""
+        folder = os.path.dirname(self.main)
+        region = self.room.split("_")[0].lower()
+        world = folder
+        while os.path.basename(world).lower() != "world" and os.path.dirname(world) != world:
+            world = os.path.dirname(world)
+        return os.path.join(world, region, name + ".txt")
+
+    def save_template(self, name):
+        """Put the room's settings into a region template in the mod, and let the room take them from there.
+
+        Objects, sounds from one spot, fade palettes and the like stay with the room. The room itself isn't saved.
+        """
+        path, source, now = self.template_path(name), self.template_files.get(name), self.template()
+        old = self.templates.get(name, {})
+        names = [n for n in list(self.file) + list(self.edits) if n not in ROOM_ONLY]
+        if now != name:             # what comes from another template has to come along
+            names += [n for n in self.templates.get(now, {}) if n in DEFAULTS]
+        own = {n for n in names if self.own(n) is not None}
+        changes = {n: number(self.get(n)) for n in dict.fromkeys(names) if n not in PACKED and self.get(n) is not None}
+        mine = [e for e, source_of in self.effects() if source_of != "region" or now != name]
+        rest = [t for t in split(old.get("Effects")) if Effect(t).name not in {e.name for e in mine}]
+        if mine:
+            changes["Effects"] = join([e.text for e in mine] + rest)
+        sounds = [x for x, source_of in self.sounds() if source_of != "region" or now != name]
+        shared = [x for x in sounds if x.type != SPOT]
+        rest = [t for t in split(old.get("AmbientSounds")) if Sound(t).key not in {x.key for x in shared}]
+        if shared:
+            changes["AmbientSounds"] = join([x.text for x in shared] + rest)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write(path, changes, source)
+        self.reload()
+        self.set("Template", None if name == next(iter(self.templates), None) else name, "template")
+        for n in changes.keys() & (own | {"Effects", "AmbientSounds"}):
+            left = [x.text for x in sounds if x.type == SPOT] if n == "AmbientSounds" else []
+            self.set(n, join(left), "template")

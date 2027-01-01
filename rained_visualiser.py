@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 
 if len(sys.argv) == 3 and sys.argv[1] == "--run-script":
     # the .exe has no separate Python, so it runs a mod's map script itself
@@ -29,6 +30,7 @@ from PIL import Image
 import roomlinks
 import roomsender
 import roomsettings
+from water import TICK, Settings, Waves, find_falls
 
 PROGRAM = os.path.dirname(os.path.abspath(__file__))
 FROZEN = getattr(sys, "frozen", False)          # running as the downloaded .exe
@@ -39,8 +41,8 @@ if FROZEN:
     os.chdir(HERE)
 VENV_PYTHON = os.path.join(HERE, ".venv", "Scripts", "python.exe")
 try:
-    from PyQt6.QtCore import QPointF, Qt, QTimer
-    from PyQt6.QtGui import QColor, QImage, QPainter
+    from PyQt6.QtCore import QPointF, QRect, Qt, QTimer
+    from PyQt6.QtGui import QColor, QImage, QKeySequence, QPainter, QRegion, QShortcut
     from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
                                  QMainWindow, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget)
 except ImportError:
@@ -50,7 +52,8 @@ except ImportError:
         raise
     sys.exit(subprocess.call([VENV_PYTHON, os.path.abspath(__file__)] + sys.argv[1:]))
 
-from linkspanel import LinksPanel, MapMaker  # noqa: E402  (needs Qt)
+from controls import PLAYER_NAMES  # noqa: E402  (needs Qt)
+from linkspanel import LinksPanel, MapMaker  # noqa: E402
 from progress import TIMES, Progress, ProgressLine, render  # noqa: E402
 from regionmap import RegionWindow  # noqa: E402
 from roommap import draw_spot  # noqa: E402
@@ -68,7 +71,7 @@ SAVE_SETTLE = 0.15      # seconds a level's files must stay the same before they
 SAVE_TIMEOUT = 5        # seconds a level's file may be missing before moving on to another level
 
 DEFAULTS = {"rained_dir": "", "palette": 0, "real_render": True,
-            "real_render_delay": 2.5, "on_top": False, "view": 0, "pipes": True, "game_dir": "", "panel": False,
+            "real_render_delay": 2.5, "on_top": False, "view": 0, "pipes": True, "moving": True, "gpu": True, "game_dir": "", "panel": False,
             "links_panel": False, "render_times": TIMES}
 
 
@@ -259,12 +262,12 @@ class Worker(threading.Thread):
             if key != shown or look != shown_look:
                 shown, shown_look = key, look
                 corner = self.level.cameras[camera]
-                out, pipe_colours = self._shade(codes, left - corner[0], top - corner[1], look, camera, tones)
+                out, pipe_colours, water = self._shade(codes, left - corner[0], top - corner[1], look, camera, tones)
                 if pipes:
-                    self._paint(out, left, top, lines, pipe_colours[0])
-                    self._paint(out, left, top, symbols, pipe_colours[1])
+                    self._draw_pipes(out, water, left, top, lines, pipe_colours[0])
+                    self._draw_pipes(out, water, left, top, symbols, pipe_colours[1])
                 self.out.put(("picture", {"pixels": out, "left": left, "top": top, "level": self.level,
-                                           "camera": corner, "index": camera, "version": self.version}))
+                                           "camera": corner, "index": camera, "version": self.version, "water": water}))
                 self._emit_real(camera)
                 self._status(time.time() - now)
             self._maybe_real(camera)
@@ -293,7 +296,16 @@ class Worker(threading.Thread):
         k.compose(px, k.NO_TONES, k.NO_TONES, k.NO_TONES, i32.copy(), 0, 0, 0.0, 0.0, np.zeros((4, 2)), 0, 0, np.zeros((30, 2, 16), np.uint32), np.uint32(0))
         k.shade(i32, i32.copy(), 0.0, 0.0, np.zeros((8, 32, 3)), np.zeros((256, 3)), np.zeros((64, 64)),
                 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0)
-        k.show(np.empty((2, 2, 3), np.uint8), i32, 0, 0, i32, 0, 0, False, 0.0, 0.0, 1.0, np.zeros(4), 0, 0, True)
+        flat = np.empty((2, 2), np.uint32)
+        picture = i32, i32, 0, 0, i32, i32, 0, 0, False, i32.copy(), np.zeros(4), np.zeros(2), np.zeros(2), \
+            np.zeros((2, 3)), np.zeros((2, 3)), 1.0
+        k.flatten(flat, 0, 0, *picture)
+        k.flatten_part(flat, 0, 0, 0, 0, 2, 2, *picture)
+        k.scale(np.empty((2, 2), np.uint32), flat, np.zeros((2, 2), np.int64), np.zeros((2, 2), np.int64), 0, 0, 2, 2)
+        k.soak(i32, i32.copy(), 0.0, 0.0, np.zeros(3), np.zeros(3), np.zeros((64, 64)), 0.0)
+        k.pour(i32.copy(), i32, 0, 0, i32, 0, 0, False, 0, 0.0, 2, 2.0, 1.0, 0.0, 0.0, 0.0, np.zeros(3), np.zeros(3),
+               np.zeros((64, 64)))
+        k.along(2, np.zeros(2), np.zeros(2), np.zeros(2))
         renderer.warm_up(self.renderer.assets)
 
     def _image(self, path):
@@ -316,7 +328,10 @@ class Worker(threading.Thread):
         return pal
 
     def _shade(self, codes, ox, oy, look, camera, decals=None):
-        """Colour a picture with the room's settings. Returns it and the colours for pipe lines and symbols."""
+        """Colour a picture with the room's settings.
+
+        Returns it, the colours for pipe lines and symbols, and what is needed to draw water in it.
+        """
         import kernels
         pal = self._palette_image(look.palette, look).astype(np.float64)
         if look.fade and camera < len(look.fade[1]):
@@ -332,7 +347,21 @@ class Worker(threading.Thread):
                       np.ascontiguousarray(noise), 1.0 - 2 * look.clouds if look.clouds else 1.0, float(look.grime),
                       1.0 - look.darkness, float(look.brightness), 1.0 + 2 * look.contrast, 1.0 - look.desaturation,
                       2 * math.pi * look.hue)
-        return out, self.pipe_colours(pal)
+        noise, level, corner = np.ascontiguousarray(noise), self.level, self.level.cameras[camera]
+        water = {"near": pal[0, 5].copy(), "far": pal[0, 4].copy(), "noise": noise, "wet": np.zeros((1, 1), np.uint32),
+                 "surface": (pal[0, 6], pal[0, 7], pal[0, 8], 1 - pal[0, 9, 0] / 255)}      # see water.py
+        if level.water >= 0:
+            water["wet"] = np.zeros(codes.shape, np.uint32)
+            kernels.soak(codes, water["wet"], float(ox), float(oy), water["near"], water["far"], noise,
+                         float((level.size[1] - level.water - level.border[3]) * 20 - 10 - corner[1] - oy))
+        return out, self.pipe_colours(pal), water
+
+    def _draw_pipes(self, out, water, left, top, pixels, colour):
+        """Draw pipe lines or symbols, above and below the water."""
+        self._paint(out, left, top, pixels, colour)
+        if water["wet"].shape == out.shape:
+            mix = [(int(colour) >> 16 - 8 * n & 255) + int(water["far"][n]) >> 1 for n in range(3)]
+            self._paint(water["wet"], left, top, pixels, mix[0] << 16 | mix[1] << 8 | mix[2])
 
     @staticmethod
     def _paint(out, left, top, pixels, colour):
@@ -543,15 +572,14 @@ class Worker(threading.Thread):
             return
         raw = done[1]
         codes = raw[..., 0].astype(np.uint32) | raw[..., 1].astype(np.uint32) << 8 | raw[..., 2].astype(np.uint32) << 16
-        out, pipe_colours = self._shade(codes, 0, 0, self.look, camera, raw[0, :256] / 255.0)
+        out, pipe_colours, water = self._shade(codes, 0, 0, self.look, camera, raw[0, :256] / 255.0)
         corner = self.level.cameras[camera]
         if self.pipes:
             # Rained marks the pixels the game lights up
             lit = np.nonzero((raw[..., 1] >= 8) & (raw[..., 1] <= 10) & (raw[..., 2] == 0))
-            self._paint(out, 0, 0, lit[::-1], pipe_colours[0])
-            self._paint(out, int(corner[0]), int(corner[1]), self.renderer.pipe_symbols(camera), pipe_colours[1])
-        self.out.put(("real", {"pixels": out, "camera": corner,
-                                "version": self.version}))
+            self._draw_pipes(out, water, 0, 0, lit[::-1], pipe_colours[0])
+            self._draw_pipes(out, water, int(corner[0]), int(corner[1]), self.renderer.pipe_symbols(camera), pipe_colours[1])
+        self.out.put(("real", {"pixels": out, "camera": corner, "version": self.version, "water": water}))
 
 
 class Canvas(QWidget):
@@ -568,6 +596,98 @@ class Canvas(QWidget):
         self.mode = self.FOLLOW
         self.info = self.real = self.editor = self.free = self.drag = None
         self.badges = []        # (room pixel x, y, text, has a link, is chosen) for each numbered exit
+        self.overlay = None     # the tab of the settings panel that draws on the picture and can be dragged there
+        self.grabbed = False
+        self.waves, self.water = None, Settings()       # the moving surface, and the room's settings for it
+        self.falls, self.falls_of = [], None            # the waterfalls, and the level and settings they come from
+        self.helpers = ThreadPoolExecutor(3, "water")
+        self.over = None                # a picture of the room with only the falling water in it
+        self.edges = None               # the surface now
+        self.flat = self.flat_of = None         # the picture at the room's size with the water in it, and what it was made from
+        self.corner = 0, 0              # room pixel of its first pixel
+        self.frame = self.frame_of = None       # the image in the window, and the picture and place it shows
+        self.parts, self.stale = {}, {}     # where moving water is in the room, and which parts the window has yet to show
+        self.wave_time = self.wave_drawn = self.wave_cost = self.find_cost = self.fall_time = 0.0
+        self.drawn = 0                  # how many times the picture was drawn
+        self.gpu = self.marks = None            # when the graphics card draws: its widget, and the one for what lies on top
+        self.on_gpu_failed = lambda reason: None
+        self.edges_then = self.edges_now = self.edges_of = None         # for the card: the surface one step ago and now
+        self.between = 1.0              # how far the time is from the one to the other
+        self.wave_timer = QTimer(self)
+        self.wave_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.wave_timer.timeout.connect(self._move_water)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+
+    def set_moving(self, on):
+        """Let the water move, or freeze it where it is."""
+        if on:
+            # don't catch up on the time it stood still
+            self.wave_time = time.time() - (self.between * TICK if self.by_gpu() else 0)
+            pause = TICK
+            if self.by_gpu():
+                pause = 1 / min(240, max(40, self.screen().refreshRate() or 60))        # the card draws every picture the screen can show
+            self.wave_timer.start(int(pause * 1000 + 0.01))
+        else:
+            self.wave_timer.stop()
+
+    def by_gpu(self):
+        """Does the graphics card draw the picture?"""
+        return bool(self.gpu) and not self.gpu.isHidden()
+
+    def use_gpu(self, on):
+        """Let the graphics card draw, or the processor. Returns why the card can't, or None."""
+        if on == self.by_gpu():
+            return None
+        if on:
+            import gpuscreen
+            if not self.gpu:
+                reason = gpuscreen.problem()
+                if reason:
+                    return reason
+                self.gpu, self.marks = gpuscreen.GpuScreen(self), gpuscreen.Marks(self)
+            for part in (self.gpu, self.marks):
+                part.setGeometry(self.rect())
+                part.show()
+                part.raise_()
+        else:
+            self.gpu.hide()
+            self.marks.hide()
+        # the two keep different things, so start afresh. The waves themselves go on
+        self.over = self.flat = self.flat_of = self.frame = self.frame_of = self.edges_of = None
+        self.parts, self.stale, self.between = {}, {}, 1.0
+        if self.wave_timer.isActive():
+            self.set_moving(True)
+        self.update()
+        return None
+
+    def gpu_failed(self, reason):
+        """The card stopped working. This comes while it is drawing, so wait until that is over."""
+        def change():
+            self.use_gpu(False)
+            self.gpu.deleteLater()
+            self.marks.deleteLater()
+            self.gpu = self.marks = None
+            self.on_gpu_failed(reason)
+        QTimer.singleShot(0, change)
+
+    def update(self, *area):
+        if self.by_gpu():
+            self.gpu.update()
+            self.marks.update()
+        else:
+            super().update(*area)
+
+    def resizeEvent(self, e):
+        for part in (self.gpu, self.marks):
+            if part:
+                part.setGeometry(self.rect())
+        super().resizeEvent(e)
+
+    def set_water(self, settings):
+        """Use the room's settings for water. While it moves it shows them by itself."""
+        self.water = settings
+        if not self.wave_timer.isActive():
+            self.update()
 
     def set_mode(self, mode):
         if mode == self.FREE and self.mode != self.FREE:
@@ -592,32 +712,255 @@ class Canvas(QWidget):
         s = min(self.width() / w, self.height() / h)
         return x - (self.width() / s - w) / 2, y - (self.height() / s - h) / 2, s
 
+    def pictures(self):
+        """The estimate and the real render, in the order the drawing code wants them."""
+        real, info = self.real, self.info
+        use = bool(real and real["version"] == info["version"] and real["camera"] == info["camera"])
+        pixels, wet, corner = (real["pixels"], real["water"]["wet"], real["camera"]) if use else \
+            (info["pixels"][:1], info["water"]["wet"][:1], (0, 0))
+        return info["pixels"], info["water"]["wet"], info["left"], info["top"], pixels, wet, int(corner[0]), int(corner[1]), use
+
+    def _find_falls(self):
+        """Look for the waterfalls again if the room or its settings changed. Returns whether they are different now."""
+        level = self.info["level"]
+        if self.falls_of and self.falls_of[0] is level and self.falls_of[1] is self.water:
+            return False
+        self.falls_of = level, self.water
+        found = find_falls(level, self.water)
+        if found == self.falls:
+            return False
+        self.falls = found
+        return True
+
+    def _find_waves(self):
+        """Have waves for this room, if it has water."""
+        level = self.info["level"]
+        if level.water < 0:
+            self.waves = None
+        elif not self.waves or self.waves.level is not level:
+            old, self.waves = self.waves, Waves(level)
+            if old and len(old.at) == len(self.waves.at):       # the same room after an edit, so carry on
+                for name in ("height", "last", "turn", "glitter", "random", "fresh", "splash"):
+                    setattr(self.waves, name, getattr(old, name))
+        if self.waves:
+            self.waves.settle(self.water)
+
+    def _surface(self):
+        """Where the surface is now and its colours, or None without water."""
+        return self.waves and self.waves.edges(self.water, self.info["camera"], self.info["level"].size[0] * 20,
+                                               self.info["water"]["surface"])
+
+    def _step(self):
+        """Move the water on by one of the game's steps."""
+        self.fall_time += TICK
+        if self.waves:
+            self.waves.step(self.water, [f for f in self.falls if f[1] < self.waves.y])
+
+    def _steps(self, now):
+        """How many steps the water is behind. Not more than 8: after a long pause it just goes on."""
+        steps = int((now - self.wave_time) / TICK)
+        self.wave_time = now if steps > 8 else self.wave_time + steps * TICK
+        return min(steps, 8)
+
+    def move_on(self):
+        """For the graphics card: bring the water to this moment, which lies between its last two steps."""
+        self._find_falls()
+        self._find_waves()
+        moving = self.wave_timer.isActive()
+        now_of = self.info, None if moving else self.water
+        if not self.edges_of or any(a is not b for a, b in zip(now_of, self.edges_of)):
+            self.edges_of = now_of
+            self.edges_then = self.edges_now = self._surface()
+        if not moving:
+            return
+        now = time.time()
+        steps = self._steps(now)
+        for left in range(steps, 0, -1):
+            if left == 1:
+                self.edges_then = self.edges_now if steps == 1 else self._surface()
+            self._step()
+        if steps:
+            self.edges_now = self._surface()
+        self.between = min(1.0, max(0.0, (now - self.wave_time) / TICK))
+
+    def fall_now(self):
+        """The time the waterfalls are at, for the graphics card."""
+        return self.fall_time + (self.between - 1) * TICK
+
+    def _find_water(self):
+        """Work out where the moving water is now: the surface, the waterfalls, and the parts of the room they are in."""
+        import kernels
+        level, water = self.info["level"], self.info["water"]
+        changed = self._find_falls()
+        shape = (level.size[1] * 20, level.size[0] * 20) if self.falls else (1, 1)
+        if changed or self.over is None or self.over.shape != shape:
+            self.over = np.zeros(shape, np.uint32)
+        groups = []         # falls that touch, with the part of the room they cover: those are quicker to draw together
+        for x, y, width, bottom, flow in sorted(self.falls):
+            part = x, math.floor(y), x + width, math.ceil(bottom)
+            if groups and x <= groups[-1][0][2]:
+                old, falls = groups[-1]
+                groups[-1] = (*map(min, part[:2], old[:2]), *map(max, part[2:], old[2:])), falls + [(x, y, width, bottom, flow)]
+            else:
+                groups.append((part, [(x, y, width, bottom, flow)]))
+        self.parts = {i: part for i, (part, _) in enumerate(groups)}
+        back, _, bl, bt, real, _, rl, rt, use = self.pictures()
+        cx, cy = map(float, self.info["camera"])
+
+        def draw(group):
+            (x0, y0, x1, y1), falls = group
+            self.over[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = 0
+            for fall in falls:
+                kernels.pour(self.over, back, bl, bt, real, rl, rt, use, *fall, self.fall_time, cx, cy,
+                             water["near"], water["far"], water["noise"])
+        # the drawing code lets other threads run, so several groups can be drawn at once
+        for _ in self.helpers.map(draw, groups) if len(groups) > 1 else map(draw, groups):
+            pass
+        self._find_waves()
+        if not self.waves:
+            self.edges = np.zeros(0), np.zeros(0), np.zeros((0, 3)), np.zeros((0, 3))
+            return
+        front, back, *colours = self._surface()
+        self.edges = front, back, *colours
+        self.parts["surface"] = 0, math.floor(min(front.min(), back.min())), level.size[0] * 20, math.ceil(front.max()) + 1
+
+    def _flat_key(self):
+        """What the picture of the room depends on, apart from water that moves by itself."""
+        frozen = None if self.wave_timer.isActive() else self.water        # then new settings need a whole new picture
+        return self.info, self.real if self.pictures()[-1] else None, frozen, self.clip(), self.dry()
+
+    def clip(self):
+        """The part of the room that may be shown: left, top, right, bottom."""
+        if self.mode != self.CAMERA:
+            return -1e9, -1e9, 1e9, 1e9
+        x, y, w, h = self.region()
+        return x, y, x + w, y + h
+
+    def dry(self):
+        """The first depth that is under water."""
+        return self.water.depth * 31 if self.water.depth is not None else 0 if self.info["level"].water_in_front else 1
+
+    def _is_flat(self):
+        """Is the picture of the room up to date?"""
+        now, old = self._flat_key(), self.flat_of
+        return bool(old) and all(a is b for a, b in zip(now[:3], old)) and now[3:] == old[3:]
+
+    def _layers(self):
+        """What kernels.flatten makes the picture of the room from."""
+        return *self.pictures(), self.over, np.array(self.clip(), float), *self.edges, float(self.dry())
+
+    def _flatten(self):
+        """Make the picture of the room. Moving the view doesn't need a new one."""
+        import kernels
+        self._find_water()
+        back, _, left, top, real, _, rl, rt, use = self.pictures()
+        right, bottom = left + back.shape[1], top + back.shape[0]
+        if use:
+            left, top = min(left, rl), min(top, rt)
+            right, bottom = max(right, rl + real.shape[1]), max(bottom, rt + real.shape[0])
+        # one more pixel on every side for what lies outside
+        self.corner = left - 1, top - 1
+        self.flat = np.empty((bottom - top + 2, right - left + 2), np.uint32)
+        kernels.flatten(self.flat, *self.corner, *self._layers())
+        self.flat_of, self.frame_of = self._flat_key(), None
+
+    def _samples(self, start, count, s, first, size):
+        """For each pixel of the window in one direction, which pixels of the picture of the room to mix."""
+        n = 1 if abs(s - round(s)) < 0.01 else 2
+        at = np.floor(start + (np.arange(count)[:, None] + (np.arange(n) + 0.5) / n) / s).astype(np.int64) - first
+        return np.clip(at, 0, size - 1)
+
+    def _moving(self):
+        """The parts to show again, as left, top, right, bottom in whole pixels of the image."""
+        ratio = self.devicePixelRatioF()
+        w, h = round(self.width() * ratio), round(self.height() * ratio)
+        x, y, s = self.placement()
+        s *= ratio
+        for a, b, c, d in self.stale.values():
+            a, b = max(0, math.floor((a - x) * s) - 1), max(0, math.floor((b - y) * s) - 1)
+            c, d = min(w, math.ceil((c - x) * s) + 1), min(h, math.ceil((d - y) * s) + 1)
+            if a < c and b < d:
+                yield a, b, c, d
+
+    def _move_water(self):
+        """Move the water on, and draw the parts it is in again."""
+        now = time.time()
+        if not self.info or not (self.waves or self.falls) or not self.isVisible() or self.window().isMinimized():
+            self.wave_time = now
+            return
+        if self.by_gpu():
+            self.gpu.update()       # it calls move_on
+            return
+        steps = self._steps(now)
+        if not steps:
+            return
+        for _ in range(steps):
+            self._step()
+        if now - self.wave_drawn < self.wave_cost * 1.5:
+            return      # a lot of moving water can take long to draw, so then show it less often
+        self.wave_drawn = now
+        if not self._is_flat():
+            self.update()
+            return
+        import kernels
+        began, ratio = time.perf_counter(), self.devicePixelRatioF()
+        before = self.parts
+        self._find_water()
+        layers = self._layers()
+        jobs = []
+        for key in {**before, **self.parts}:
+            both = [p[key] for p in (before, self.parts) if key in p]
+            part = *map(min, *(p[:2] for p in both * 2)), *map(max, *(p[2:] for p in both * 2))
+            jobs.append(part)
+            old = self.stale.get(key, part)
+            self.stale[key] = *map(min, part[:2], old[:2]), *map(max, part[2:], old[2:])
+        for _ in self.helpers.map(lambda part: kernels.flatten_part(self.flat, *self.corner, *part, *layers), jobs):
+            pass
+        self.find_cost = time.perf_counter() - began
+        area = QRegion()
+        for a, b, c, d in self._moving():
+            x, y = math.floor(a / ratio), math.floor(b / ratio)
+            area += QRect(x, y, math.ceil(c / ratio) - x, math.ceil(d / ratio) - y)
+        if area.isEmpty():
+            self.stale = {}
+        else:
+            self.update(area)
+
     def paintEvent(self, _):
         painter = QPainter(self)
-        if not self.info:
+        if not self.info or self.by_gpu():
             painter.fillRect(self.rect(), Qt.GlobalColor.black)
             return
         import kernels
+        began = time.perf_counter()
+        self.drawn += 1
         # draw in real screen pixels, so it stays sharp when Windows scales the display
         ratio = self.devicePixelRatioF()
         w, h = max(1, round(self.width() * ratio)), max(1, round(self.height() * ratio))
         x, y, s = self.placement()
-        clip = np.array([-1e9, -1e9, 1e9, 1e9])
-        if self.mode == self.CAMERA:
-            a = self.region()
-            clip = np.array([a[0], a[1], a[0] + a[2], a[1] + a[3]], float)
-        real, lv = self.real, self.info["level"]
-        use_real = bool(real and real["version"] == self.info["version"] and real["camera"] == self.info["camera"])
-        shown = real if use_real else {"pixels": self.info["pixels"][:1], "camera": (0, 0)}
-        lw, lh = lv.size
-        water = (lh - lv.water - lv.border[3]) * 20 - 10 if lv.water >= 0 else 1 << 30
-        out = np.empty((h, w, 3), np.uint8)
-        kernels.show(out, self.info["pixels"], self.info["left"], self.info["top"], shown["pixels"],
-                     int(shown["camera"][0]), int(shown["camera"][1]), use_real, float(x), float(y), float(s * ratio),
-                     clip, int(water), lw * 20, lv.water_in_front)
-        image = QImage(out.data, w, h, w * 3, QImage.Format.Format_RGB888)
+        if not self._is_flat():
+            self._flatten()
+        now = x, y, s, w, h
+        same = self.frame_of == now
+        if not same:
+            if self.frame is None or self.frame.shape != (h, w):
+                self.frame = np.empty((h, w), np.uint32)
+            self.frame_of = now
+            self.samples = (self._samples(x, w, s * ratio, self.corner[0], self.flat.shape[1]),
+                            self._samples(y, h, s * ratio, self.corner[1], self.flat.shape[0]))
+        for part in self._moving() if same else [(0, 0, w, h)]:
+            kernels.scale(self.frame, self.flat, *self.samples, *part)
+        self.stale = {}
+        image = QImage(self.frame.data, w, h, w * 4, QImage.Format.Format_RGB32)
         image.setDevicePixelRatio(ratio)
         painter.drawImage(0, 0, image)
+        if same:
+            self.wave_cost = self.find_cost + time.perf_counter() - began
+        self.draw_marks(painter)
+
+    def draw_marks(self, painter):
+        """Draw what lies on top of the picture: the numbered exits, and the open tab's objects."""
+        x, y, s = self.placement()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         font = painter.font()
         font.setBold(True)
@@ -625,6 +968,44 @@ class Canvas(QWidget):
         for bx, by, text, linked, chosen in self.badges:
             draw_spot(painter, QPointF((bx - x) * s, (by - y) * s), text,
                       QColor(255, 210, 60) if linked else QColor(190, 190, 190), ring=chosen)
+        if self.overlay:
+            self.overlay.draw(painter, self.to_window)
+
+    # the game counts from the bottom left of the room without its border, with y going up
+
+    def to_window(self, x, y):
+        """Point of the window for a place in the game's coordinates."""
+        level, (left, top, s) = self.info["level"], self.placement()
+        return QPointF((x + level.border[0] * 20 - left) * s, ((level.size[1] - level.border[3]) * 20 - y - top) * s)
+
+    def to_game(self, point):
+        level, (left, top, s) = self.info["level"], self.placement()
+        return point.x() / s + left - level.border[0] * 20, (level.size[1] - level.border[3]) * 20 - point.y() / s - top
+
+    def middle(self):
+        """The middle of the picture in the game's coordinates, kept inside the room."""
+        if not self.info:
+            return 0.0, 0.0
+        level = self.info["level"]
+        x, y = self.to_game(QPointF(self.width() / 2, self.height() / 2))
+        w = (level.size[0] - level.border[0] - level.border[2]) * 20
+        h = (level.size[1] - level.border[1] - level.border[3]) * 20
+        return float(round(max(0, min(w, x)))), float(round(max(0, min(h, y))))
+
+    def look_at(self, x, y):
+        """Move a place in the game's coordinates to the middle of the window."""
+        if self.info:
+            self._go_free()
+            p, s = self.to_window(x, y), self.free[2]
+            self.free = self.free[0] + (p.x() - self.width() / 2) / s, self.free[1] + (p.y() - self.height() / 2) / s, s
+            self._moved()
+
+    def keyPressEvent(self, e):
+        step = 20 if e.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1
+        keys = {Qt.Key.Key_Delete: ("delete", 0, 0), Qt.Key.Key_Left: ("move", -step, 0), Qt.Key.Key_Right: ("move", step, 0),
+                Qt.Key.Key_Up: ("move", 0, step), Qt.Key.Key_Down: ("move", 0, -step)}
+        if not (self.overlay and self.info and e.key() in keys and self.overlay.key(*keys[e.key()])):
+            super().keyPressEvent(e)
 
     def _badge_at(self, place):
         """The numbered exit under the mouse, or None."""
@@ -642,15 +1023,27 @@ class Canvas(QWidget):
 
     def mousePressEvent(self, e):
         badge = self._badge_at(e.position())
-        if badge is None:
+        if self.overlay and self.info and e.button() == Qt.MouseButton.LeftButton and \
+                self.overlay.press(e.position(), self.to_window, self.to_game):
+            self.grabbed = True
+        elif badge is None:
             self.drag = e.position()
         elif e.button() == Qt.MouseButton.LeftButton:
             self.on_badge(badge)
 
     def mouseReleaseEvent(self, _):
         self.drag = None
+        if self.grabbed:
+            self.grabbed = False
+            self.overlay and self.overlay.release()
 
     def mouseMoveEvent(self, e):
+        if self.drag is None and self.overlay and self.info:
+            held = e.modifiers()
+            on = self.overlay.move(e.position(), self.to_window, self.to_game,
+                                   bool(held & Qt.KeyboardModifier.ShiftModifier), bool(held & Qt.KeyboardModifier.ControlModifier))
+            self.setCursor(Qt.CursorShape.SizeAllCursor if on else Qt.CursorShape.ArrowCursor)
+            return
         if self.drag is None:
             self.setCursor(Qt.CursorShape.ArrowCursor if self._badge_at(e.position()) is None
                            else Qt.CursorShape.PointingHandCursor)
@@ -723,19 +1116,44 @@ class Window(QMainWindow):
         self.line = ProgressLine()
         self.links = {}                             # (mod, region) -> its links, with unsaved changes
         self.links_version = None
-        self.room, self.rooms = None, {}            # settings of the room being shown, and of every room seen so far
+        self.room, self.rooms = None, {}            # settings of the room being shown, and of every (room, slugcat) so far
+        self.timelines = {}                         # room -> the slugcat whose own settings are being edited
         self.room_checked = 0
         self.worker_status, self.note = "", 0       # note: until when to keep a message in the status bar
         if not os.path.isdir(roomsettings.mods_folder(settings["game_dir"] or ".")):
             settings["game_dir"] = roomsettings.find_game() or ""
         self.pipe_box = QCheckBox("Pipe lines")
         self.pipe_box.setChecked(settings["pipes"])
+        self.move_box = QCheckBox("Moving water")
+        self.move_box.setToolTip("Untick to freeze waves and waterfalls where they are.")
+        self.move_box.setChecked(settings["moving"])
+        self.gpu_box = QCheckBox("Graphics card")
         self.top_box = QCheckBox("Stay on top")
         self.top_box.setChecked(settings["on_top"])
         self.status = QLabel()
         self.status.setMinimumWidth(50)
+        self.fps = QLabel("0 fps")
+        self.fps.setToolTip("How many pictures were drawn in the last second. The picture is only drawn when something in it\n"
+                            "changes. Moving water goes up to 40, as in the game, and slows down to stay easy on the processor.")
+        self.fps.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.fps.setMinimumWidth(self.fps.fontMetrics().horizontalAdvance("000 fps"))
+        self.fps_seen = 0, time.perf_counter()
+        self.fps_timer = QTimer(self)
+        self.fps_timer.timeout.connect(self._count_fps)
+        self.fps_timer.start(1000)
         self.canvas = Canvas(settings["rained_dir"], lambda c: setattr(self.worker, "centre", c),
                              lambda: self.mode.setCurrentIndex(Canvas.FREE), lambda i: self.links_panel.choose(i))
+        self.canvas.set_moving(settings["moving"])
+        self.canvas.on_gpu_failed = self._gpu_failed
+        self.gpu_mark = os.path.join(LIVE, "graphics card.trying")      # is there until the card has drawn something
+        self.gpu_box.setToolTip(self.GPU_TIP)
+        if settings["gpu"]:
+            if os.path.exists(self.gpu_mark):
+                settings["gpu"] = False
+                self._gpu_failed("the program stopped the last time it started to use it")
+            else:
+                self._use_gpu(True)     # before the window shows, or Windows has to make the window again
+        self.gpu_box.toggled.connect(self._gpu)
 
         rows = []
         for widgets in ((self.mode, self.palette_box, self.panel_button, self.save_button, self.pipe_box),
@@ -758,6 +1176,10 @@ class Window(QMainWindow):
         low = QHBoxLayout()
         low.setContentsMargins(0, 0, 8, 0)
         low.addWidget(self.status, 1)
+        low.addWidget(self.fps)
+        low.addSpacing(12)
+        low.addWidget(self.move_box)
+        low.addWidget(self.gpu_box)
         low.addWidget(self.top_box)
         box.addLayout(low)
         body = QWidget()
@@ -791,11 +1213,23 @@ class Window(QMainWindow):
         self.map_maker.done.connect(self._map_done)
         self.panel.changed.connect(self._room_changed)
         self.panel.save.connect(self._save_room)
+        self.panel.timeline_picked.connect(self._pick_timeline)
+        self.panel.template_picked.connect(self._save_template)
+        self.panel.message.connect(self._say)
+        self.panel.tab_changed.connect(self._overlay)
+        self.panel.objects.level = lambda: self.canvas.info and self.canvas.info["level"]
+        for tab in (self.panel.objects, self.panel.sounds):
+            tab.centre = self.canvas.middle
+            tab.redraw.connect(self.canvas.update)
+            tab.show_place.connect(self.canvas.look_at)
+        for keys, forward in (("Ctrl+Z", False), ("Ctrl+Y", True), ("Ctrl+Shift+Z", True)):
+            QShortcut(QKeySequence(keys), self).activated.connect(lambda f=forward: self._step_back(f))
         self.save_button.clicked.connect(self._save_room)
         self.send_button.clicked.connect(self._send)
         self.batch_button.clicked.connect(self._send_batch)
         self.region_button.clicked.connect(self._open_region)
         self.pipe_box.toggled.connect(self._pipes)
+        self.move_box.toggled.connect(self._move)
         self.top_box.toggled.connect(self._on_top)
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, settings["on_top"])
 
@@ -881,6 +1315,17 @@ class Window(QMainWindow):
         # also called when the window is minimised, so ask whether the panel itself was closed
         self.panel_button.setChecked(not self.panel.isHidden())
         self.links_button.setChecked(not self.links_panel.isHidden())
+        self._overlay()
+
+    def _overlay(self):
+        """Let the open tab of the settings panel draw on the picture."""
+        self.canvas.overlay = None if self.panel.isHidden() else self.panel.overlay()
+        self.canvas.grabbed = False
+        self.canvas.update()
+
+    def _step_back(self, forward):
+        if self.room and not self.panel.isHidden() and self.room.step_back(forward):
+            self._room_changed()
 
     def _open_panel(self, panel, on):
         """Open or close a panel. Only one is open at a time."""
@@ -1032,11 +1477,45 @@ class Window(QMainWindow):
 
     def _new_room(self, name):
         """Start from the settings the room has in the game. Unsaved changes to other rooms are remembered."""
-        if name not in self.rooms:
-            self.rooms[name] = roomsettings.RoomSettings(self.settings["game_dir"], name, self.settings["palette"])
-        self.room = self.rooms[name]
+        key = name, self.timelines.get(name)
+        if key not in self.rooms:
+            self.rooms[key] = roomsettings.RoomSettings(self.settings["game_dir"], name, self.settings["palette"], key[1])
+        self.room = self.rooms[key]
         self.room.refresh()
         self._room_changed()
+        self._overlay()
+
+    def _reload_settings(self, name):
+        """Read a room's settings again, for every slugcat that was looked at."""
+        for (room, _), settings in self.rooms.items():
+            if room == name:
+                settings.reload()
+
+    def _pick_timeline(self, name):
+        """Edit the settings for one slugcat, or the normal ones."""
+        self.timelines[self.room.room] = name
+        self._new_room(self.room.room)
+
+    def _save_template(self, name):
+        """Put the room's settings into a region template in the mod."""
+        room, title, b = self.room, "Save as template", QMessageBox.StandardButton
+        path, short = room.template_path(name), name.split("_settingstemplate_")[-1].capitalize()
+        region = room.room.split("_")[0].upper()
+        if QMessageBox.question(
+                self, title, f"Change the {short} template of {region}?\n\nEvery room in {region} that builds on it will change, "
+                             "including the game's own rooms while your mod is on. Objects, sounds from one spot and fade "
+                             f"palettes stay with this room.\n\nFile in your mod: {path}", b.Yes | b.No, b.No) != b.Yes:
+            return
+        try:
+            room.save_template(name)
+        except OSError as e:
+            QMessageBox.warning(self, title, f"Couldn't save the template:\n\n{e}")
+            return
+        for other in self.rooms.values():
+            other.reload()
+        self._room_changed()
+        self._say(f"Saved the {short} template of {region}. Click Save to room so that this room takes its settings from it.",
+                  path)
 
     def _room_changed(self):
         """Show the room's settings everywhere."""
@@ -1046,11 +1525,12 @@ class Window(QMainWindow):
         self.palette_box.blockSignals(False)
         self.settings["palette"] = room.get("Palette")
         self.worker.look = Look(room)
+        self.canvas.set_water(Settings(room))
         n = len(room.edits)
         for button in (self.save_button, self.panel.save_button):
             button.setEnabled(n > 0)
             button.setText(f"Save to room ({n})" if n else "Save to room")
-            button.setToolTip("Unsaved: " + ", ".join(room.edits) if n else "No unsaved changes")
+            button.setToolTip("Unsaved: " + ", ".join(room.changed_words()) if n else "No unsaved changes")
         self.panel.show_room(room, self.panel.camera, self.panel.cameras)
 
     def _save_room(self):
@@ -1076,26 +1556,29 @@ class Window(QMainWindow):
             choice, ok = QInputDialog.getItem(self, title, f"More than one mod has {room.room}. Save to:", names, 0, False)
             if not ok:
                 return False
-            room.path, room.chosen = room.files[names.index(choice)], True
+            room.choose(room.files[names.index(choice)])
         yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
         palette = room.edits.get("Palette")
         if palette is not None and not palette_path(self.settings["rained_dir"], room.game_dir, palette) \
                 and QMessageBox.question(self, title, f"There is no palette {palette}, so the preview is showing palette 0 "
                                                       f"instead.\n\nSave {palette} anyway?", yes | no, no) != yes:
             return False
+        who = PLAYER_NAMES.get(room.timeline, room.timeline)
+        for_one = f" for {who}" if who else ""
         if not os.path.exists(room.path) and QMessageBox.question(
-                self, title, f"{room.room} has no settings file yet. Create this one?\n\n{room.path}", yes | no, yes) != yes:
+                self, title, f"{room.room} has no settings file{for_one} yet. Create this one?\n\n{room.path}",
+                yes | no, yes) != yes:
             return False
-        names, was = list(room.edits), room.saved("Palette")
+        names, was = room.changed_words(), room.saved("Palette")
         try:
             room.save()
         except OSError as e:
             QMessageBox.warning(self, title, f"Couldn't save the settings:\n\n{e}")
             return False
-        text = f"Saved to {room.room}: " + ", ".join(
+        text = f"Saved to {room.room}{for_one}: " + ", ".join(
             f"palette {palette}" + (f" (was {was})" if was is not None else "") if n == "Palette" and palette is not None
             else n for n in names)
-        others = roomsettings.slugcat_versions(room.path)
+        others = [] if room.timeline else roomsettings.slugcat_versions(room.main)
         if others:
             text += ". Some slugcats use their own file instead: " + ", ".join(os.path.basename(f) for f in others)
         self.note = time.time() + 8
@@ -1121,8 +1604,8 @@ class Window(QMainWindow):
                 choice, ok = QInputDialog.getItem(self, title, f"More than one mod has {name}. Send to:", names, 0, False)
                 if not ok:
                     return None
-                room.path, room.chosen = done[names.index(choice)], True
-            path = room.path if room.path in done else done[0]
+                room.choose(done[names.index(choice)])
+            path = room.main if room.main in done else done[0]
             if roomlinks.file_exits(path[:-len("_settings.txt")] + ".txt") is None:
                 QMessageBox.warning(self, title, f"The {name}.txt in your mod isn't a rendered room. It may be a Rained "
                                                  "project, so it won't be replaced. Move it somewhere else first:\n\n"
@@ -1237,7 +1720,7 @@ class Window(QMainWindow):
             return
         self.batch, self.batch_done, self.batch_failed = [], [], {}
         for project in dialog.chosen():
-            room = self.rooms.get(project.name) or roomsettings.RoomSettings(self.settings["game_dir"], project.name)
+            room = self.rooms.get((project.name, None)) or roomsettings.RoomSettings(self.settings["game_dir"], project.name)
             folder = self._send_folder(project.name, room, True)
             if folder:
                 self.batch.append((project, folder))
@@ -1266,8 +1749,7 @@ class Window(QMainWindow):
         name, folder = self.sender.room, self.sender.folder
         if not problem:
             self.batch_done.append((name, folder))
-            if name in self.rooms:
-                self.rooms[name].reload()
+            self._reload_settings(name)
         elif problem != "Cancelled":
             self.batch_failed[name] = problem
         if self.batch:
@@ -1341,10 +1823,8 @@ class Window(QMainWindow):
             return
         first = f"Sent {name} to {roomsettings.mod_name(self.settings['game_dir'], folder)}. "
         self._send_over(first + "Load the room again in the game to see it.")
-        room = self.rooms.get(name)
-        if room:
-            room.reload()
-        if self.room is not room or not room:
+        self._reload_settings(name)
+        if not self.room or self.room.room != name:
             return
         self._room_changed()
         self._show_links()
@@ -1365,6 +1845,57 @@ class Window(QMainWindow):
     def _pipes(self, on):
         self.settings["pipes"] = self.worker.pipes = on
 
+    def _count_fps(self):
+        drawn, now = self.canvas.drawn, time.perf_counter()
+        before, then = self.fps_seen
+        self.fps_seen = drawn, now
+        self.fps.setText(f"{round((drawn - before) / (now - then))} fps")
+        if self.canvas.by_gpu() and os.path.exists(self.gpu_mark):
+            if self.canvas.gpu.frames > 2:
+                self._forget_trying()
+            else:
+                self.canvas.update()        # the first room can take minutes, so find out now whether the card works
+
+    def _move(self, on):
+        self.settings["moving"] = on
+        self.canvas.set_moving(on)
+
+    GPU_TIP = "Let the graphics card draw the picture. Water then moves as smoothly as your screen can show it."
+
+    def _gpu(self, on):
+        self.settings["gpu"] = on
+        self._use_gpu(on)
+
+    def _use_gpu(self, on):
+        if on:
+            os.makedirs(LIVE, exist_ok=True)
+            open(self.gpu_mark, "w").close()
+        reason = self.canvas.use_gpu(on)
+        if reason:
+            self._gpu_failed(reason)
+            return
+        if not on:
+            self._forget_trying()
+        self._tick_gpu(on)
+        self.gpu_box.setToolTip(self.GPU_TIP)
+
+    def _gpu_failed(self, reason):
+        """The processor draws now. The setting stays, so the next start tries the card again."""
+        self._forget_trying()
+        self._tick_gpu(False)
+        self.gpu_box.setToolTip(f"{self.GPU_TIP}\n\nIt is off because {reason}.")
+
+    def _tick_gpu(self, on):
+        self.gpu_box.blockSignals(True)
+        self.gpu_box.setChecked(on)
+        self.gpu_box.blockSignals(False)
+
+    def _forget_trying(self):
+        try:
+            os.remove(self.gpu_mark)
+        except OSError:
+            pass
+
     def _real(self, on):
         self.settings["real_render"] = self.worker.real_on = on
 
@@ -1379,7 +1910,7 @@ class Window(QMainWindow):
             b = QMessageBox.StandardButton
             answer = QMessageBox.question(
                 self, "Unsaved room settings", "Save the changed settings before closing?\n\n" + "\n".join(
-                    f"{r.room}: {', '.join(r.edits)}" for r in unsaved), b.Save | b.Discard | b.Cancel, b.Save)
+                    f"{r.room}{f' ({r.timeline})' if r.timeline else ''}: {', '.join(r.changed_words())}" for r in unsaved), b.Save | b.Discard | b.Cancel, b.Save)
             if answer == b.Save:
                 for self.room in unsaved:
                     if not self._save_room():
@@ -1408,6 +1939,7 @@ class Window(QMainWindow):
         self.settings["panel"] = self.panel_button.isChecked()
         self.settings["links_panel"] = self.links_button.isChecked()
         self.timer.stop()
+        self._forget_trying()
         self.settings["view"] = self.canvas.mode
         self.worker.stop.set()
         self.worker.join(3)
